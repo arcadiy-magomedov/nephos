@@ -1,7 +1,36 @@
 {
-  "revision": "48b10fa505aeb51fbd127fc60a5c660040e823b7",
-  "models": [
-    {"directory":"face_detection_yunet","file":"face_detection_yunet_2023mar.onnx","sha256":"8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4","bytes":232589,"license":"MIT"},
-    {"directory":"face_recognition_sface","file":"face_recognition_sface_2021dec.onnx","sha256":"0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79","bytes":38696353,"license":"Apache-2.0"}
-  ]
+  "pipelineModelVersion": "scrfd10g-dfa-kprpe-vitb-wf12m-v2",
+  "preprocessVersion": "exif-rgb-scrfd640-dfa160-kprpe112-v2",
+  "embeddingDim": 512,
+  "detector": {
+    "name": "SCRFD-10G-KPS",
+    "archiveUrl": "https://github.com/deepinsight/insightface/releases/download/model-zoo/buffalo_l.zip",
+    "archiveBytes": 288621354,
+    "archiveSha256": "80ffe37d8a5940d59a7384c201a2a38d4741f2f3c51eef46ebb28218a7b0ca2f",
+    "member": "det_10g.onnx",
+    "file": "det_10g.onnx",
+    "bytes": 16923827,
+    "sha256": "5838f7fe053675b1c7a08b633df49e7af5495cee0493c7dcf6697200b85b5b91",
+    "license": "Non-commercial research only (InsightFace)"
+  },
+  "aligner": {
+    "name": "CVLFace DFA MobileNet",
+    "repo": "minchul/cvlface_DFA_mobilenet",
+    "revision": "8317e6dda53d91e7074979923144c2cc08906a33",
+    "url": "https://huggingface.co/minchul/cvlface_DFA_mobilenet/resolve/8317e6dda53d91e7074979923144c2cc08906a33/model.safetensors",
+    "sourceBytes": 2007980,
+    "sourceSha256": "80b6e922e4c76c10d5e24061fe47cd96112d18689bf5ae7e34af52e641c18c4a",
+    "file": "dfa_mobilenet.onnx",
+    "license": "MIT code; non-commercial dataset weights (CVLFace)"
+  },
+  "recognizer": {
+    "name": "CVLFace AdaFace ViT-Base KP-RPE (WebFace12M)",
+    "repo": "minchul/cvlface_adaface_vit_base_kprpe_webface12m",
+    "revision": "daefd5012d369588bd214fbaf4cc6b1d286e7066",
+    "url": "https://huggingface.co/minchul/cvlface_adaface_vit_base_kprpe_webface12m/resolve/daefd5012d369588bd214fbaf4cc6b1d286e7066/model.safetensors",
+    "sourceBytes": 460344344,
+    "sourceSha256": "99d16ed4aac0fdf0fcc82526b9b70703f3ec8c3041bf1bf44bd22751536e65db",
+    "file": "kprpe_vitb_webface12m.onnx",
+    "license": "MIT code; WebFace12M non-commercial research weights (CVLFace)"
+  }
 }

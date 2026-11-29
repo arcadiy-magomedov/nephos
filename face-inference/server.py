@@ -1,6 +1,4 @@
-import hashlib
 import hmac
-import json
 import os
 import signal
 import sys
@@ -12,6 +10,7 @@ root = Path(__file__).resolve().parent
 if str(root) not in sys.path:
     sys.path.insert(0, str(root))
 
+from model_manifest import verify_models  # noqa: E402
 from worker_pool import (  # noqa: E402
     MAX_BYTES,
     WorkerBusyError,
@@ -31,8 +30,9 @@ max_requests = parse_max_requests()
 pool = WorkerPool(
     [sys.executable, str(root / "infer.py"), "--worker"],
     workers=workers,
-    timeout=45,
+    timeout=90,
     max_requests=max_requests,
+    memory_limit_mb=int(os.environ.get("WORKER_MEMORY_MB", "2200")),
 )
 
 
@@ -91,10 +91,7 @@ class Handler(BaseHTTPRequestHandler):
 def run_server():
     httpd = None
     try:
-        manifest = json.loads((root / "models.json").read_text())
-        for model in manifest["models"]:
-            if hashlib.sha256((root / "models" / model["file"]).read_bytes()).hexdigest() != model["sha256"]:
-                raise RuntimeError("Model checksum failed at startup")
+        verify_models(root)
         pool.warm()
         httpd = ThreadingHTTPServer(("0.0.0.0", 8090), Handler)
 

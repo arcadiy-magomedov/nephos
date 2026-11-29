@@ -136,8 +136,26 @@ public sealed class ApiTests
         Assert.Equal("complete", (await repository.JobAsync(owner, claim.Id, default))!.Status);
         var observation = Assert.Single(await repository.FacesAsync(owner, source.Id, null, null, 100, default));
         Assert.Equal(hash, observation.SourceSha256);
-        Assert.NotNull(observation.PersonId);
+        Assert.Null(observation.PersonId);
+        Assert.Single(await repository.FacesAsync(owner, null, null, null, 100, default, unclustered: true));
         Assert.Empty(await repository.FacesAsync("other-" + owner, source.Id, null, null, 100, default));
+
+        // Second photo of the same person triggers automatic clustering into a stable unnamed person.
+        var second = PersistenceTests.Source(owner) with { Size = original.Length, Sha256 = hash };
+        app.Source.Sources[second.Id] = (second, original);
+        Assert.Equal(HttpStatusCode.Accepted, (await client.PostAsync($"/v1/faces/jobs/{second.Id}", null)).StatusCode);
+        await worker.ProcessAsync((await repository.ClaimAsync(default))!, default);
+        var firstAfter = Assert.Single(await repository.FacesAsync(owner, source.Id, null, null, 100, default));
+        var secondAfter = Assert.Single(await repository.FacesAsync(owner, second.Id, null, null, 100, default));
+        Assert.NotNull(firstAfter.PersonId);
+        Assert.Equal(firstAfter.PersonId, secondAfter.PersonId);
+        Assert.Empty(await repository.FacesAsync(owner, null, null, null, 100, default, unclustered: true));
+
+        var clusterResponse = await client.PostAsync("/v1/faces/cluster", null);
+        Assert.Equal(HttpStatusCode.OK, clusterResponse.StatusCode);
+        var summary = await clusterResponse.Content.ReadFromJsonAsync<ClusterSummary>();
+        Assert.NotNull(summary);
+        Assert.Equal(0, summary.UnclusteredCount);
     }
 
     private sealed class DisableDuringInference(ControlledSource source, string hash) : IInferenceClient
@@ -175,18 +193,24 @@ public sealed class ApiTests
         await using var app = new FacesApplication();
         var owner = "owner-" + Guid.NewGuid();
         var source = PersistenceTests.Source(owner);
+        var second = PersistenceTests.Source(owner);
         app.Source.Sources[source.Id] = (source, []);
+        app.Source.Sources[second.Id] = (second, []);
         using var client = app.Authenticated(owner);
         using var other = app.Authenticated("recipient-" + Guid.NewGuid());
         Assert.Equal(HttpStatusCode.NotFound, (await other.PostAsync($"/v1/faces/jobs/{source.Id}", null)).StatusCode);
         Assert.Equal(HttpStatusCode.Accepted, (await client.PostAsync($"/v1/faces/jobs/{source.Id}", null)).StatusCode);
+        Assert.Equal(HttpStatusCode.Accepted, (await client.PostAsync($"/v1/faces/jobs/{second.Id}", null)).StatusCode);
         var repo = app.Services.GetRequiredService<IFaceRepository>();
-        var claim = (await repo.ClaimAsync(default))!;
-        await repo.CompleteAsync(claim, PersistenceTests.Result(source.Sha256), default);
-        var face = (await repo.FacesAsync(owner, null, null, null, 100, default)).Single();
+        await repo.CompleteAsync((await repo.ClaimAsync(default))!, PersistenceTests.Result(source.Sha256), default);
+        await repo.CompleteAsync((await repo.ClaimAsync(default))!, PersistenceTests.Result(second.Sha256), default);
+        await repo.ReclusterOwnerAsync(owner, default);
+        var face = (await repo.FacesAsync(owner, source.Id, null, null, 100, default)).Single();
+        Assert.NotNull(face.PersonId);
         Assert.Equal(HttpStatusCode.NotFound, (await other.GetAsync($"/v1/faces/people/{face.PersonId}")).StatusCode);
         Assert.Equal(HttpStatusCode.NotFound, (await other.PutAsJsonAsync($"/v1/faces/people/{face.PersonId}/name", new NameRequest("stolen", []))).StatusCode);
         app.Source.Sources.Remove(source.Id);
+        app.Source.Sources.Remove(second.Id);
         var page = await client.GetFromJsonAsync<Page<Face>>("/v1/faces/observations");
         Assert.Empty(page!.Items);
     }

@@ -1,4 +1,4 @@
-"""Actual YuNet/SFace evaluation. Labels come exclusively from source metadata."""
+"""Actual SCRFD/DFA/KP-RPE ViT-B evaluation. Labels come exclusively from source metadata."""
 
 import json
 import sys
@@ -41,15 +41,15 @@ for i, left in enumerate(sources):
         pair = {"left": left["id"], "right": sources[j]["id"], "similarity": matrix[i][j]}
         (same if left["label"] == sources[j]["label"] else different).append(pair)
 report = {
-    "threshold": 0.45,
+    "threshold": 0.42,
     "ambiguityMargin": 0.05,
     "source": "publisher metadata; not inferred image identities",
     "fixtures": results,
     "similarityMatrix": matrix,
     "samePersonPairs": same,
     "differentPersonPairs": different,
-    "falsePairSplits": [p for p in same if p["similarity"] is None or p["similarity"] < 0.45],
-    "falsePairMerges": [p for p in different if p["similarity"] is not None and p["similarity"] >= 0.45],
+    "falsePairSplits": [p for p in same if p["similarity"] is None or p["similarity"] < 0.42],
+    "falsePairMerges": [p for p in different if p["similarity"] is not None and p["similarity"] >= 0.42],
 }
 (root / "results").mkdir(exist_ok=True)
 (root / "results/real-inference.json").write_text(json.dumps(report, indent=2) + "\n")

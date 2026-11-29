@@ -5,8 +5,9 @@ namespace Nephos.Faces.Api;
 public sealed record FaceMatchCandidate(Guid PersonId, Guid RootId, float[] Vector);
 
 /// <summary>
-/// Vector-retrieval boundary for face clustering. Currently backed by per-person centroids
-/// in PostgreSQL; can be swapped for pgvector/VectorChord or an external vector service.
+/// Vector-retrieval boundary for face clustering. Backed by multi-prototype sub-centroids
+/// in PostgreSQL (up to K=6 512-D prototypes per unmerged person); swappable for
+/// pgvector/VectorChord or an external vector service.
 /// </summary>
 public interface IFaceVectorIndex
 {
@@ -19,45 +20,25 @@ public interface IFaceVectorIndex
 public sealed class PostgresCentroidVectorIndex : IFaceVectorIndex
 {
     private const int CandidateLimit = 64;
-    private const int RepresentativesPerPerson = 8;
+    private const int RepresentativesPerPerson = 12;
 
     public async Task<IReadOnlyList<FaceMatchCandidate>> SearchCandidatesAsync(
         NpgsqlConnection connection, string owner, string pipelineVersion, float[] query, CancellationToken ct)
     {
-        var centroids = new List<(Guid PersonId, float[] Centroid)>();
-        await using (var cmd = new NpgsqlCommand("""
-            SELECT person_id, centroid FROM person_centroids
-            WHERE owner=$1 AND pipeline_version=$2
-            """, connection))
-        {
-            cmd.Parameters.AddWithValue(owner);
-            cmd.Parameters.AddWithValue(pipelineVersion);
-            await using var reader = await cmd.ExecuteReaderAsync(ct);
-            while (await reader.ReadAsync(ct))
-                centroids.Add((reader.GetGuid(0), reader.GetFieldValue<float[]>(1)));
-        }
+        var bestByPerson = await ReadPrototypeScoresAsync(connection, owner, pipelineVersion, query, ct);
 
-        // Self-heal once if centroids have not yet been populated for pre-existing people of this owner.
-        if (centroids.Count == 0)
+        // Self-heal once if prototypes have not yet been populated for pre-existing people of this owner.
+        if (bestByPerson.Count == 0)
         {
             await BackfillOwnerAsync(connection, owner, pipelineVersion, ct);
-            await using var reload = new NpgsqlCommand("""
-                SELECT person_id, centroid FROM person_centroids
-                WHERE owner=$1 AND pipeline_version=$2
-                """, connection);
-            reload.Parameters.AddWithValue(owner);
-            reload.Parameters.AddWithValue(pipelineVersion);
-            await using var reader = await reload.ExecuteReaderAsync(ct);
-            while (await reader.ReadAsync(ct))
-                centroids.Add((reader.GetGuid(0), reader.GetFieldValue<float[]>(1)));
-            if (centroids.Count == 0) return [];
+            bestByPerson = await ReadPrototypeScoresAsync(connection, owner, pipelineVersion, query, ct);
+            if (bestByPerson.Count == 0) return [];
         }
 
-        var topPeople = centroids
-            .Select(c => (c.PersonId, Score: Clustering.Similarity(query, c.Centroid)))
-            .OrderByDescending(c => c.Score)
+        var topPeople = bestByPerson
+            .OrderByDescending(kv => kv.Value)
             .Take(CandidateLimit)
-            .Select(c => c.PersonId)
+            .Select(kv => kv.Key)
             .ToArray();
         if (topPeople.Length == 0) return [];
 
@@ -72,16 +53,23 @@ public sealed class PostgresCentroidVectorIndex : IFaceVectorIndex
                 FROM people WHERE owner=$1 AND resolve_person($1, id) IN (SELECT root FROM top_roots)
             ),
             candidates AS (
-                SELECT CASE WHEN t.manual_override THEN t.manual_person_id ELSE o.generated_person_id END AS person,
-                       o.embedding, o.confidence, j.created_at, o.id
+                SELECT CASE WHEN t.manual_override THEN t.manual_person_id
+                            WHEN a.observation_id IS NOT NULL THEN a.person_id
+                            ELSE o.generated_person_id END AS person,
+                       o.embedding, o.quality, o.quality_score, o.confidence, j.created_at, o.id
                 FROM observations o
                 JOIN jobs j ON j.id=o.job_id
                 JOIN face_tracks t ON t.id=o.track_id
+                LEFT JOIN auto_cluster_assignments a ON a.observation_id=o.id
                 WHERE o.owner=$1 AND j.pipeline_version=$2 AND j.status='complete' AND o.embedding IS NOT NULL
+                  AND (o.quality='anchor' OR t.manual_override)
             ),
             scoped AS (
                 SELECT c.person, gp.root, c.embedding,
-                       row_number() OVER (PARTITION BY c.person ORDER BY c.confidence DESC, c.created_at DESC, c.id DESC) AS pos
+                       row_number() OVER (
+                           PARTITION BY c.person
+                           ORDER BY c.quality_score DESC, c.confidence DESC, c.created_at DESC, c.id DESC
+                       ) AS pos
                 FROM candidates c JOIN group_people gp ON gp.person_id=c.person
             )
             SELECT person, root, embedding FROM scoped WHERE pos <= $4
@@ -98,19 +86,45 @@ public sealed class PostgresCentroidVectorIndex : IFaceVectorIndex
         return results;
     }
 
+    private static async Task<Dictionary<Guid, double>> ReadPrototypeScoresAsync(
+        NpgsqlConnection connection, string owner, string pipelineVersion, float[] query, CancellationToken ct)
+    {
+        var bestByPerson = new Dictionary<Guid, double>();
+        await using var cmd = new NpgsqlCommand("""
+            SELECT person_id, vector FROM person_prototypes
+            WHERE owner=$1 AND pipeline_version=$2
+            """, connection);
+        cmd.Parameters.AddWithValue(owner);
+        cmd.Parameters.AddWithValue(pipelineVersion);
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+        {
+            var personId = reader.GetGuid(0);
+            var score = Clustering.Similarity(query, reader.GetFieldValue<float[]>(1));
+            if (!bestByPerson.TryGetValue(personId, out var existing) || score > existing)
+                bestByPerson[personId] = score;
+        }
+        return bestByPerson;
+    }
+
     public async Task RecomputePersonAsync(
         NpgsqlConnection connection, string owner, string pipelineVersion, Guid personId, CancellationToken ct)
     {
-        var vectors = new List<float[]>();
+        var anchors = new List<(float[] Vector, double Weight)>();
+        var fallbacks = new List<(float[] Vector, double Weight)>();
         await using (var cmd = new NpgsqlCommand("""
-            SELECT o.embedding
+            SELECT o.embedding, o.quality, o.quality_score, t.manual_override
             FROM observations o
             JOIN jobs j ON j.id=o.job_id
             JOIN face_tracks t ON t.id=o.track_id
+            LEFT JOIN auto_cluster_assignments a ON a.observation_id=o.id
             WHERE o.owner=$1 AND j.pipeline_version=$2 AND j.status='complete' AND o.embedding IS NOT NULL
-              AND (CASE WHEN t.manual_override THEN t.manual_person_id ELSE o.generated_person_id END) = $3
-            ORDER BY o.confidence DESC, j.created_at DESC, o.id DESC
-            LIMIT 256
+              AND (CASE WHEN t.manual_override THEN t.manual_person_id
+                        WHEN a.observation_id IS NOT NULL THEN a.person_id
+                        ELSE o.generated_person_id END) = $3
+            ORDER BY (o.quality='anchor' OR t.manual_override) DESC,
+                     o.quality_score DESC, o.confidence DESC, j.created_at DESC, o.id DESC
+            LIMIT 512
             """, connection))
         {
             cmd.Parameters.AddWithValue(owner);
@@ -118,51 +132,45 @@ public sealed class PostgresCentroidVectorIndex : IFaceVectorIndex
             cmd.Parameters.AddWithValue(personId);
             await using var reader = await cmd.ExecuteReaderAsync(ct);
             while (await reader.ReadAsync(ct))
-                vectors.Add(reader.GetFieldValue<float[]>(0));
+            {
+                var vec = reader.GetFieldValue<float[]>(0);
+                if (vec.Length != Pipeline.EmbeddingDim) continue;
+                var quality = reader.GetString(1);
+                var score = Math.Max(0.1, reader.GetDouble(2));
+                var manual = reader.GetBoolean(3);
+                if (quality == "anchor" || manual) anchors.Add((vec, score));
+                else fallbacks.Add((vec, score));
+            }
         }
 
-        if (vectors.Count == 0)
+        var source = anchors.Count > 0 ? anchors : fallbacks;
+        await using (var delete = new NpgsqlCommand("""
+            DELETE FROM person_prototypes WHERE owner=$1 AND pipeline_version=$2 AND person_id=$3
+            """, connection))
         {
-            await using var delete = new NpgsqlCommand("""
-                DELETE FROM person_centroids WHERE owner=$1 AND pipeline_version=$2 AND person_id=$3
-                """, connection);
             delete.Parameters.AddWithValue(owner);
             delete.Parameters.AddWithValue(pipelineVersion);
             delete.Parameters.AddWithValue(personId);
             await delete.ExecuteNonQueryAsync(ct);
-            return;
         }
 
-        var sum = new double[128];
-        var validCount = 0;
-        foreach (var vec in vectors)
+        if (source.Count == 0) return;
+
+        var prototypes = Clustering.BuildPrototypes(source, Pipeline.MaxPrototypesPerPerson);
+        for (var i = 0; i < prototypes.Count; i++)
         {
-            if (vec.Length != 128) continue;
-            validCount++;
-            for (var i = 0; i < 128; i++) sum[i] += vec[i];
+            await using var insert = new NpgsqlCommand("""
+                INSERT INTO person_prototypes(owner, pipeline_version, person_id, prototype_index, vector, member_count, updated_at)
+                VALUES($1, $2, $3, $4, $5, $6, now())
+                """, connection);
+            insert.Parameters.AddWithValue(owner);
+            insert.Parameters.AddWithValue(pipelineVersion);
+            insert.Parameters.AddWithValue(personId);
+            insert.Parameters.AddWithValue(i);
+            insert.Parameters.AddWithValue(prototypes[i].Vector);
+            insert.Parameters.AddWithValue(prototypes[i].MemberCount);
+            await insert.ExecuteNonQueryAsync(ct);
         }
-        if (validCount == 0) return;
-
-        double normSq = 0;
-        for (var i = 0; i < 128; i++) normSq += sum[i] * sum[i];
-        var norm = Math.Sqrt(normSq);
-        if (norm <= 0 || !double.IsFinite(norm)) return;
-
-        var centroid = new float[128];
-        for (var i = 0; i < 128; i++) centroid[i] = (float)(sum[i] / norm);
-
-        await using var upsert = new NpgsqlCommand("""
-            INSERT INTO person_centroids(owner, pipeline_version, person_id, centroid, observation_count, updated_at)
-            VALUES($1, $2, $3, $4, $5, now())
-            ON CONFLICT(owner, pipeline_version, person_id)
-            DO UPDATE SET centroid=EXCLUDED.centroid, observation_count=EXCLUDED.observation_count, updated_at=now()
-            """, connection);
-        upsert.Parameters.AddWithValue(owner);
-        upsert.Parameters.AddWithValue(pipelineVersion);
-        upsert.Parameters.AddWithValue(personId);
-        upsert.Parameters.AddWithValue(centroid);
-        upsert.Parameters.AddWithValue(validCount);
-        await upsert.ExecuteNonQueryAsync(ct);
     }
 
     private async Task BackfillOwnerAsync(
@@ -170,10 +178,13 @@ public sealed class PostgresCentroidVectorIndex : IFaceVectorIndex
     {
         var people = new List<Guid>();
         await using (var cmd = new NpgsqlCommand("""
-            SELECT DISTINCT CASE WHEN t.manual_override THEN t.manual_person_id ELSE o.generated_person_id END AS person_id
+            SELECT DISTINCT CASE WHEN t.manual_override THEN t.manual_person_id
+                                 WHEN a.observation_id IS NOT NULL THEN a.person_id
+                                 ELSE o.generated_person_id END AS person_id
             FROM observations o
             JOIN jobs j ON j.id=o.job_id
             JOIN face_tracks t ON t.id=o.track_id
+            LEFT JOIN auto_cluster_assignments a ON a.observation_id=o.id
             WHERE o.owner=$1 AND j.pipeline_version=$2 AND j.status='complete' AND o.embedding IS NOT NULL
             """, connection))
         {

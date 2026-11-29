@@ -19,13 +19,26 @@ public sealed class FaceDatabaseFixture;
 public sealed class PersistenceTests
 {
     private static NpgsqlDataSource Open() => NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("FACES_TEST_CONNECTION")!);
-    internal static InferenceResult Result(string hash, int axis = 0)
+    internal static InferenceResult Result(string hash, int axis = 0, string quality = "anchor")
     {
-        var vector = new float[128]; vector[axis] = 1;
+        var vector = new float[Pipeline.EmbeddingDim]; vector[axis] = 1;
         return new(Pipeline.Model, Pipeline.Preprocess, hash, 300, 400, "exif-normalized",
-            [new(0.1, 0.2, 0.4, 0.4, 0.99, "usable", vector)]);
+            [new(0.1, 0.2, 0.4, 0.4, 0.95, quality, vector, quality == "anchor" ? 0.9 : 0.45, 24.0, 0.92)]);
     }
     internal static AnalysisSource Source(string owner) => new(Guid.NewGuid(), Guid.NewGuid(), owner, "image/jpeg", 200, new string('a', 64));
+
+    private static async Task<(AnalysisSource First, AnalysisSource Second)> IngestPairAsync(
+        PostgresFaceRepository r, string owner, int axis)
+    {
+        var first = Source(owner);
+        var second = Source(owner);
+        await r.EnqueueAsync(owner, first, default);
+        await r.CompleteAsync((await r.ClaimAsync(default))!, Result(first.Sha256, axis), default);
+        await r.EnqueueAsync(owner, second, default);
+        await r.CompleteAsync((await r.ClaimAsync(default))!, Result(second.Sha256, axis), default);
+        await r.ReclusterOwnerAsync(owner, default);
+        return (first, second);
+    }
 
     [DatabaseFact]
     public async Task DurableClusteringNamesMergesUndoSplitsAndOwnerIsolation()
@@ -41,15 +54,20 @@ public sealed class PersistenceTests
         var second = Source(owner);
         await r.EnqueueAsync(owner, second, default);
         await r.CompleteAsync((await r.ClaimAsync(default))!, Result(second.Sha256), default);
-        var third = Source(owner);
-        await r.EnqueueAsync(owner, third, default);
-        await r.CompleteAsync((await r.ClaimAsync(default))!, Result(third.Sha256, 1), default);
+        var (third, fourth) = await IngestPairAsync(r, owner, axis: 1);
+        var stranger = Source(owner);
+        await r.EnqueueAsync(owner, stranger, default);
+        await r.CompleteAsync((await r.ClaimAsync(default))!, Result(stranger.Sha256, axis: 9), default);
+        await r.ReclusterOwnerAsync(owner, default);
+
         var people = await r.PeopleAsync(owner, null, 100, null, default);
         Assert.Equal(2, people.Count);
         var faces = await r.FacesAsync(owner, null, null, null, 100, default);
         var same = faces.Single(f => f.AssetId == first.AssetId).PersonId!.Value;
         Assert.Equal(same, faces.Single(f => f.AssetId == second.Id).PersonId);
         var different = faces.Single(f => f.AssetId == third.Id).PersonId!.Value;
+        Assert.Equal(different, faces.Single(f => f.AssetId == fourth.Id).PersonId);
+        Assert.Null(faces.Single(f => f.AssetId == stranger.Id).PersonId);
         Assert.NotEqual(same, different);
         Assert.True(await r.NameAsync(owner, same, new("Publisher label", ["alias"]), default));
         Assert.True(await r.MergeAsync(owner, different, same, default));
@@ -57,9 +75,9 @@ public sealed class PersistenceTests
         var rr = new PostgresFaceRepository(restarted);
         Assert.Equal("Publisher label", (await rr.PersonAsync(owner, same, default))!.Name);
         Assert.Equal(same, (await rr.PersonAsync(owner, different, default))!.RedirectId);
-        Assert.Equal(3, (await rr.AssetsAsync(owner, different, null, 100, default)).Count);
+        Assert.Equal(4, (await rr.AssetsAsync(owner, different, null, 100, default)).Count);
         Assert.True(await rr.MergeAsync(owner, different, null, default));
-        Assert.Single(await rr.AssetsAsync(owner, different, null, 100, default));
+        Assert.Equal(2, (await rr.AssetsAsync(owner, different, null, 100, default)).Count);
         var splitFace = faces.Single(f => f.AssetId == second.Id);
         Assert.True(await rr.AssignAsync(owner, splitFace.Id, new(null, true), default));
         Assert.Equal(3, (await rr.PeopleAsync(owner, null, 100, null, default)).Count);
@@ -123,12 +141,8 @@ public sealed class PersistenceTests
         await using var db = Open();
         var repository = new PostgresFaceRepository(db);
         var owner = "merge-label-" + Guid.NewGuid();
-        var first = Source(owner);
-        var second = Source(owner);
-        await repository.EnqueueAsync(owner, first, default);
-        await repository.CompleteAsync((await repository.ClaimAsync(default))!, Result(first.Sha256), default);
-        await repository.EnqueueAsync(owner, second, default);
-        await repository.CompleteAsync((await repository.ClaimAsync(default))!, Result(second.Sha256, 1), default);
+        var (first, _) = await IngestPairAsync(repository, owner, axis: 0);
+        var (second, _) = await IngestPairAsync(repository, owner, axis: 1);
         var faces = await repository.FacesAsync(owner, null, null, null, 100, default);
         var source = faces.Single(face => face.AssetId == first.Id).PersonId!.Value;
         var target = faces.Single(face => face.AssetId == second.Id).PersonId!.Value;
@@ -139,7 +153,7 @@ public sealed class PersistenceTests
         Assert.Equal("Preserved name", (await reader.PersonAsync(owner, target, default))!.Name);
         Assert.Equal(target, Assert.Single(await reader.PeopleAsync(owner, null, 100, "source alias", default)).Id);
         Assert.Single(await reader.PeopleAsync(owner, null, 100, null, default));
-        Assert.Equal(2, (await reader.AssetsAsync(owner, target, null, 100, default)).Count);
+        Assert.Equal(4, (await reader.AssetsAsync(owner, target, null, 100, default)).Count);
         Assert.True(await reader.NameAsync(owner, target, new("Target label", []), default));
         Assert.True(await reader.NameAsync(owner, source, new("Source label", ["source alias"]), default));
         Assert.Equal("Target label", (await reader.PersonAsync(owner, target, default))!.Name);
@@ -199,16 +213,12 @@ public sealed class PersistenceTests
         await using var db = Open();
         var r = new PostgresFaceRepository(db);
         var owner = "centroids-" + Guid.NewGuid();
-        var s1 = Source(owner);
-        var s2 = Source(owner);
+        var (s1, s1b) = await IngestPairAsync(r, owner, axis: 0);
+        var (s2, _) = await IngestPairAsync(r, owner, axis: 1);
         var s3 = Source(owner);
-        await r.EnqueueAsync(owner, s1, default);
-        await r.CompleteAsync((await r.ClaimAsync(default))!, Result(s1.Sha256, axis: 0), default);
-        await r.EnqueueAsync(owner, s2, default);
-        await r.CompleteAsync((await r.ClaimAsync(default))!, Result(s2.Sha256, axis: 1), default);
 
-        // Centroids must be persisted per unmerged person_id.
-        await using (var countCmd = db.CreateCommand("SELECT count(*) FROM person_centroids WHERE owner=$1"))
+        // Prototypes must be persisted per unmerged person_id.
+        await using (var countCmd = db.CreateCommand("SELECT count(DISTINCT person_id) FROM person_prototypes WHERE owner=$1"))
         {
             countCmd.Parameters.AddWithValue(owner);
             Assert.Equal(2L, (long)(await countCmd.ExecuteScalarAsync(default))!);
@@ -219,16 +229,17 @@ public sealed class PersistenceTests
         var p2 = faces.Single(f => f.AssetId == s2.Id).PersonId!.Value;
         Assert.True(await r.MergeAsync(owner, p2, p1, default));
 
-        // Incoming face matching axis 1 must still match p2's unmerged centroid (under merged group p1) and preserve unmerge.
+        // Incoming face matching axis 1 must still match p2's unmerged prototype (under merged group p1) and preserve unmerge.
         await r.EnqueueAsync(owner, s3, default);
         await r.CompleteAsync((await r.ClaimAsync(default))!, Result(s3.Sha256, axis: 1), default);
         Assert.True(await r.MergeAsync(owner, p2, null, default));
-        Assert.Equal(2, (await r.AssetsAsync(owner, p2, null, 100, default)).Count);
-        Assert.Single(await r.AssetsAsync(owner, p1, null, 100, default));
+        Assert.Equal(3, (await r.AssetsAsync(owner, p2, null, 100, default)).Count);
+        Assert.Equal(2, (await r.AssetsAsync(owner, p1, null, 100, default)).Count);
 
-        // Deleting all assets for p1 removes its centroid cleanly.
+        // Deleting all assets for p1 removes its prototypes cleanly.
         await r.DeleteAssetAsync(owner, s1.Id, default);
-        await using (var remaining = db.CreateCommand("SELECT count(*) FROM person_centroids WHERE owner=$1 AND person_id=$2"))
+        await r.DeleteAssetAsync(owner, s1b.Id, default);
+        await using (var remaining = db.CreateCommand("SELECT count(*) FROM person_prototypes WHERE owner=$1 AND person_id=$2"))
         {
             remaining.Parameters.AddWithValue(owner);
             remaining.Parameters.AddWithValue(p1);
@@ -242,20 +253,16 @@ public sealed class PersistenceTests
         await using var db = Open();
         var r = new PostgresFaceRepository(db);
         var owner = "backfill-" + Guid.NewGuid();
-        var s1 = Source(owner);
-        var s2 = Source(owner);
+        var (s1, _) = await IngestPairAsync(r, owner, axis: 0);
+        var (s2, _) = await IngestPairAsync(r, owner, axis: 1);
         var s3 = Source(owner);
         var s4 = Source(owner);
-        await r.EnqueueAsync(owner, s1, default);
-        await r.CompleteAsync((await r.ClaimAsync(default))!, Result(s1.Sha256, axis: 0), default);
-        await r.EnqueueAsync(owner, s2, default);
-        await r.CompleteAsync((await r.ClaimAsync(default))!, Result(s2.Sha256, axis: 1), default);
         var facesBefore = await r.FacesAsync(owner, null, null, null, 100, default);
         var p1 = facesBefore.Single(f => f.AssetId == s1.Id).PersonId!.Value;
         var p2 = facesBefore.Single(f => f.AssetId == s2.Id).PersonId!.Value;
 
-        // Simulate a database upgraded before centroids were populated.
-        await using (var wipe = db.CreateCommand("DELETE FROM person_centroids WHERE owner=$1"))
+        // Simulate a database upgraded before prototypes were populated.
+        await using (var wipe = db.CreateCommand("DELETE FROM person_prototypes WHERE owner=$1"))
         {
             wipe.Parameters.AddWithValue(owner);
             await wipe.ExecuteNonQueryAsync(default);
@@ -277,13 +284,9 @@ public sealed class PersistenceTests
         await using var db = Open();
         var r = new PostgresFaceRepository(db);
         var owner = "assign-root-" + Guid.NewGuid();
-        var s1 = Source(owner);
-        var s2 = Source(owner);
+        var (s1, _) = await IngestPairAsync(r, owner, axis: 0);
+        var (s2, _) = await IngestPairAsync(r, owner, axis: 1);
         var s3 = Source(owner);
-        await r.EnqueueAsync(owner, s1, default);
-        await r.CompleteAsync((await r.ClaimAsync(default))!, Result(s1.Sha256, axis: 0), default);
-        await r.EnqueueAsync(owner, s2, default);
-        await r.CompleteAsync((await r.ClaimAsync(default))!, Result(s2.Sha256, axis: 1), default);
         await r.EnqueueAsync(owner, s3, default);
         await r.CompleteAsync((await r.ClaimAsync(default))!, Result(s3.Sha256, axis: 2), default);
         var faces = await r.FacesAsync(owner, null, null, null, 100, default);
@@ -377,8 +380,12 @@ public sealed class PersistenceTests
         var r = new PostgresFaceRepository(db);
         var owner = "reprocess-" + Guid.NewGuid();
         var source = Source(owner);
+        var second = Source(owner);
         var originalJob = await r.EnqueueAsync(owner, source, default);
         await r.CompleteAsync((await r.ClaimAsync(default))!, Result(source.Sha256), default);
+        await r.EnqueueAsync(owner, second, default);
+        await r.CompleteAsync((await r.ClaimAsync(default))!, Result(second.Sha256), default);
+        await r.ReclusterOwnerAsync(owner, default);
         var original = Assert.Single(await r.FacesAsync(owner, source.Id, null, null, 100, default));
         Assert.True(await r.NameAsync(owner, original.PersonId!.Value, new("Kept", ["Kept alias"]), default));
         Assert.True(await r.AssignAsync(owner, original.Id, new(null, true), default));
@@ -399,8 +406,12 @@ public sealed class PersistenceTests
         Assert.Equal(split.PersonId, Assert.Single(await r.FacesAsync(owner, source.Id, null, null, 100, default)).PersonId);
         Assert.True(await r.AssignAsync(owner, after.Id, new(null), default));
         Assert.Null(Assert.Single(await r.FacesAsync(owner, source.Id, null, null, 100, default)).PersonId);
-        await using var count = db.CreateCommand("SELECT count(*) FROM observations WHERE owner=$1");
+        // Reclustering must respect explicit manual-unknown and never re-attach it.
+        await r.ReclusterOwnerAsync(owner, default);
+        Assert.Null(Assert.Single(await r.FacesAsync(owner, source.Id, null, null, 100, default)).PersonId);
+        await using var count = db.CreateCommand("SELECT count(*) FROM observations WHERE owner=$1 AND track_id=$2");
         count.Parameters.AddWithValue(owner);
+        count.Parameters.AddWithValue(original.Id);
         Assert.Equal(2L, await count.ExecuteScalarAsync());
     }
 
@@ -432,12 +443,8 @@ public sealed class PersistenceTests
         await using var db = Open();
         var r = new PostgresFaceRepository(db);
         var owner = "undo-lineage-" + Guid.NewGuid();
-        var first = Source(owner);
-        var second = Source(owner);
-        await r.EnqueueAsync(owner, first, default);
-        await r.CompleteAsync((await r.ClaimAsync(default))!, Result(first.Sha256), default);
-        await r.EnqueueAsync(owner, second, default);
-        await r.CompleteAsync((await r.ClaimAsync(default))!, Result(second.Sha256, 1), default);
+        var (first, _) = await IngestPairAsync(r, owner, axis: 0);
+        var (second, _) = await IngestPairAsync(r, owner, axis: 1);
         var a = Assert.Single(await r.FacesAsync(owner, first.Id, null, null, 100, default)).PersonId!.Value;
         var b = Assert.Single(await r.FacesAsync(owner, second.Id, null, null, 100, default)).PersonId!.Value;
         Assert.True(await r.MergeAsync(owner, b, a, default));
@@ -447,5 +454,59 @@ public sealed class PersistenceTests
         Assert.Equal(a, Assert.Single(await r.FacesAsync(owner, whileMerged.Id, null, null, 100, default)).PersonId);
         Assert.True(await r.MergeAsync(owner, b, null, default));
         Assert.Equal(b, Assert.Single(await r.FacesAsync(owner, whileMerged.Id, null, null, 100, default)).PersonId);
+    }
+
+    [DatabaseFact]
+    public async Task MultiPrototypePersonMatchesDistinctAgingErasWithoutDilution()
+    {
+        await using var db = Open();
+        var r = new PostgresFaceRepository(db);
+        var owner = "aging-eras-" + Guid.NewGuid();
+        var (era1a, _) = await IngestPairAsync(r, owner, axis: 10);
+        var personId = Assert.Single(await r.FacesAsync(owner, era1a.Id, null, null, 100, default)).PersonId!.Value;
+        Assert.True(await r.NameAsync(owner, personId, new("Growing Child", []), default));
+
+        // Manually tag a later-age photo (orthogonal axis 11) to the same person -> builds 2 distinct prototypes.
+        var era2a = Source(owner);
+        await r.EnqueueAsync(owner, era2a, default);
+        await r.CompleteAsync((await r.ClaimAsync(default))!, Result(era2a.Sha256, axis: 11), default);
+        var era2Face = Assert.Single(await r.FacesAsync(owner, era2a.Id, null, null, 100, default));
+        Assert.Null(era2Face.PersonId);
+        Assert.True(await r.AssignAsync(owner, era2Face.Id, new(personId), default));
+
+        await using (var protoCount = db.CreateCommand("SELECT count(*) FROM person_prototypes WHERE owner=$1 AND person_id=$2"))
+        {
+            protoCount.Parameters.AddWithValue(owner);
+            protoCount.Parameters.AddWithValue(personId);
+            Assert.Equal(2L, (long)(await protoCount.ExecuteScalarAsync(default))!);
+        }
+
+        // New photos from EITHER era match the person immediately on online ingest.
+        var era1New = Source(owner);
+        await r.EnqueueAsync(owner, era1New, default);
+        await r.CompleteAsync((await r.ClaimAsync(default))!, Result(era1New.Sha256, axis: 10), default);
+        var era2New = Source(owner);
+        await r.EnqueueAsync(owner, era2New, default);
+        await r.CompleteAsync((await r.ClaimAsync(default))!, Result(era2New.Sha256, axis: 11), default);
+        Assert.Equal(personId, Assert.Single(await r.FacesAsync(owner, era1New.Id, null, null, 100, default)).PersonId);
+        Assert.Equal(personId, Assert.Single(await r.FacesAsync(owner, era2New.Id, null, null, 100, default)).PersonId);
+    }
+
+    [DatabaseFact]
+    public async Task ReclusteringCleanlyDeletesEmptyUnnamedAutoClustersWithoutForeignKeyErrors()
+    {
+        await using var db = Open();
+        var r = new PostgresFaceRepository(db);
+        var owner = "cleanup-empty-" + Guid.NewGuid();
+        var (first, second) = await IngestPairAsync(r, owner, axis: 20);
+        var clusterId = Assert.Single(await r.FacesAsync(owner, first.Id, null, null, 100, default)).PersonId!.Value;
+
+        // Delete one of the two photos so the remaining single photo drops below MinClusterAssets on recluster.
+        await r.DeleteAssetAsync(owner, first.Id, default);
+        var summary = await r.ReclusterOwnerAsync(owner, default);
+
+        Assert.Equal(1, summary.UnclusteredCount);
+        Assert.Null(Assert.Single(await r.FacesAsync(owner, second.Id, null, null, 100, default)).PersonId);
+        Assert.Null(await r.PersonAsync(owner, clusterId, default));
     }
 }
