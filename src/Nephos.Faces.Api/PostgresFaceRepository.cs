@@ -55,8 +55,11 @@ public sealed class PostgresFaceRepository(NpgsqlDataSource data, IFaceVectorInd
         var tracks = new List<Guid>();
         var affectedPeople = new HashSet<Guid>();
         await using (var query = Command(c, """
-            SELECT t.id, t.manual_override, t.manual_person_id, o.generated_person_id
-            FROM face_tracks t LEFT JOIN observations o ON o.track_id=t.id AND o.owner=t.owner
+            SELECT t.id, t.manual_override, t.manual_person_id,
+                   CASE WHEN a.observation_id IS NOT NULL THEN a.person_id ELSE o.generated_person_id END
+            FROM face_tracks t
+            LEFT JOIN observations o ON o.track_id=t.id AND o.owner=t.owner
+            LEFT JOIN auto_cluster_assignments a ON a.observation_id=o.id
             WHERE t.owner=$1 AND t.asset_id=$2
             """, owner, assetId))
         await using (var reader = await query.ExecuteReaderAsync(ct))
@@ -73,6 +76,10 @@ public sealed class PostgresFaceRepository(NpgsqlDataSource data, IFaceVectorInd
         {
             await Execute(c, "DELETE FROM corrections WHERE owner=$1 AND subject_id=ANY($2)", ct, owner, tracks.ToArray());
             await Execute(c, "DELETE FROM track_exclusions WHERE owner=$1 AND track_id=ANY($2)", ct, owner, tracks.ToArray());
+            await Execute(c, """
+                DELETE FROM auto_cluster_assignments WHERE owner=$1
+                  AND observation_id IN (SELECT id FROM observations WHERE owner=$1 AND track_id=ANY($2))
+                """, ct, owner, tracks.ToArray());
             await Execute(c, "DELETE FROM observations WHERE owner=$1 AND track_id=ANY($2)", ct, owner, tracks.ToArray());
             await Execute(c, "DELETE FROM face_tracks WHERE owner=$1 AND id=ANY($2)", ct, owner, tracks.ToArray());
             foreach (var personId in affectedPeople)
@@ -145,19 +152,21 @@ public sealed class PostgresFaceRepository(NpgsqlDataSource data, IFaceVectorInd
 
     private sealed record Track(Guid Id, double X, double Y, double Width, double Height, bool Manual, Guid? Person);
 
-    public async Task CompleteAsync(FaceJob job, InferenceResult result, CancellationToken ct)
+    public async Task<bool> CompleteAsync(FaceJob job, InferenceResult result, CancellationToken ct)
     {
         Clustering.Validate(result, job);
         await using var c = await data.OpenConnectionAsync(ct);
         await using var tx = await c.BeginTransactionAsync(ct);
         await Lock(c, job.Owner, ct);
         if (await ScalarId(c, "SELECT id FROM jobs WHERE id=$1 AND lease_token=$2 AND status='running' AND lease_until>now() FOR UPDATE",
-                ct, job.Id, job.LeaseToken) is null) return;
+                ct, job.Id, job.LeaseToken) is null) return false;
         var tracks = new List<Track>();
         await using (var command = Command(c, """
             SELECT t.id,t.x,t.y,t.width,t.height,t.manual_override,
               CASE WHEN t.manual_override THEN t.manual_person_id ELSE
-                (SELECT o.generated_person_id FROM observations o JOIN jobs j ON j.id=o.job_id
+                (SELECT CASE WHEN a.observation_id IS NOT NULL THEN a.person_id ELSE o.generated_person_id END
+                 FROM observations o JOIN jobs j ON j.id=o.job_id
+                 LEFT JOIN auto_cluster_assignments a ON a.observation_id=o.id
                  WHERE o.track_id=t.id ORDER BY j.created_at DESC LIMIT 1) END
             FROM face_tracks t WHERE t.owner=$1 AND t.asset_id=$2 AND t.source_sha256=$3 LIMIT 128
             """, job.Owner, job.AssetId, job.SourceSha256))
@@ -167,8 +176,9 @@ public sealed class PostgresFaceRepository(NpgsqlDataSource data, IFaceVectorInd
                     reader.GetBoolean(5), reader.IsDBNull(6) ? null : reader.GetGuid(6)));
 
         var used = new HashSet<Guid>();
-        var sessionAdded = new List<FaceMatchCandidate>();
+        var usedRootsInAsset = new HashSet<Guid>();
         var touchedPeople = new HashSet<Guid>();
+        var hasUnclusteredAnchor = false;
         foreach (var face in result.Faces)
         {
             var track = tracks.Where(t => !used.Contains(t.Id))
@@ -181,35 +191,40 @@ public sealed class PostgresFaceRepository(NpgsqlDataSource data, IFaceVectorInd
                     INSERT INTO face_tracks(id,owner,asset_id,source_sha256,x,y,width,height) VALUES($1,$2,$3,$4,$5,$6,$7,$8)
                     """, ct, trackId, job.Owner, job.AssetId, job.SourceSha256, face.X, face.Y, face.Width, face.Height);
             Guid? person = track?.Person;
-            if (face.Embedding is { } vector && person is null && track?.Manual != true)
+            if (person is Guid existingPerson)
             {
-                var candidates = (await index.SearchCandidatesAsync(c, job.Owner, Pipeline.Version, vector, ct))
-                    .Concat(sessionAdded);
+                var existingRoot = await ScalarId(c, "SELECT resolve_person($1,$2)", ct, job.Owner, existingPerson) ?? existingPerson;
+                usedRootsInAsset.Add(existingRoot);
+            }
+            else if (face.Embedding is { } vector && track?.Manual != true)
+            {
+                var threshold = face.Quality == "anchor" ? Pipeline.Threshold : Pipeline.UsableThreshold;
+                var candidates = await index.SearchCandidatesAsync(c, job.Owner, Pipeline.Version, vector, ct);
                 var scores = candidates.GroupBy(r => r.RootId)
+                    .Where(g => !usedRootsInAsset.Contains(g.Key))
                     .Select(g =>
                     {
                         var best = g.OrderByDescending(r => Clustering.Similarity(vector, r.Vector)).First();
                         return (Person: best.PersonId, Root: g.Key, Score: Clustering.Similarity(vector, best.Vector));
                     })
-                    .Where(s => s.Score >= Pipeline.Threshold).OrderByDescending(s => s.Score).ToArray();
+                    .Where(s => s.Score >= threshold).OrderByDescending(s => s.Score).ToArray();
                 foreach (var candidate in scores)
                 {
-                    if (scores.Any(s => s.Root != candidate.Root && s.Score >= candidate.Score - 0.05)) break;
+                    if (scores.Any(s => s.Root != candidate.Root && s.Score >= candidate.Score - Pipeline.AmbiguityMargin)) break;
                     if (await ScalarId(c, """
                         SELECT person_id FROM track_exclusions WHERE owner=$1 AND track_id=$2
                         AND resolve_person(owner,person_id)=$3 LIMIT 1
                         """, ct, job.Owner, trackId, candidate.Root) is null)
-                    { person = candidate.Person; break; }
+                    {
+                        person = candidate.Person;
+                        usedRootsInAsset.Add(candidate.Root);
+                        break;
+                    }
                 }
-                if (person is null)
-                {
-                    person = Guid.NewGuid();
-                    await Execute(c, "INSERT INTO people(id,owner) VALUES($1,$2)", ct, person, job.Owner);
-                }
-                var root = await ScalarId(c, "SELECT resolve_person($1,$2)", ct, job.Owner, person) ?? person.Value;
-                sessionAdded.Add(new(person.Value, root, vector));
+                if (person is null && face.Quality == "anchor") hasUnclusteredAnchor = true;
             }
-            if (person is Guid matchedPerson && face.Embedding is not null) touchedPeople.Add(matchedPerson);
+            if (person is Guid matchedPerson && face.Embedding is not null && (face.Quality == "anchor" || track?.Manual == true))
+                touchedPeople.Add(matchedPerson);
             Guid? cluster = null;
             if (person is not null)
                 cluster = await ScalarId(c, """
@@ -218,16 +233,194 @@ public sealed class PostgresFaceRepository(NpgsqlDataSource data, IFaceVectorInd
                     """, ct, Guid.NewGuid(), job.Owner, job.PipelineVersion, person);
             await Execute(c, """
                 INSERT INTO observations(id,job_id,track_id,owner,generated_person_id,embedding,quality,confidence,
-                    x,y,width,height,image_width,image_height,model_version,preprocess_version,cluster_id)
-                VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
+                    x,y,width,height,image_width,image_height,model_version,preprocess_version,cluster_id,
+                    quality_score,embedding_norm,pose_score)
+                VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
                 """, ct, Guid.NewGuid(), job.Id, trackId, job.Owner, person, face.Embedding, face.Quality, face.Confidence,
-                face.X, face.Y, face.Width, face.Height, result.Width, result.Height, result.ModelVersion, result.PreprocessVersion, cluster);
+                face.X, face.Y, face.Width, face.Height, result.Width, result.Height, result.ModelVersion, result.PreprocessVersion, cluster,
+                face.QualityScore, face.EmbeddingNorm, face.PoseScore);
         }
         await Execute(c, "UPDATE jobs SET status=$1,lease_token=NULL,lease_until=NULL WHERE id=$2", ct,
             result.Faces.Length == 0 ? "no_faces" : "complete", job.Id);
         foreach (var personId in touchedPeople)
             await index.RecomputePersonAsync(c, job.Owner, job.PipelineVersion, personId, ct);
         await tx.CommitAsync(ct);
+        return hasUnclusteredAnchor;
+    }
+
+    public async Task<ClusterSummary> ReclusterOwnerAsync(string owner, CancellationToken ct)
+    {
+        await using var c = await data.OpenConnectionAsync(ct);
+        await using var tx = await c.BeginTransactionAsync(ct);
+        await Lock(c, owner, ct);
+
+        // Identify people that are user-anchored (named, aliased, or part of a merge redirect).
+        var pinnedPeople = new HashSet<Guid>();
+        var resolvedRoots = new Dictionary<Guid, Guid>();
+        await using (var pq = Command(c, """
+            SELECT p.id, resolve_person(p.owner, p.id),
+                   (p.name IS NOT NULL OR cardinality(p.aliases) > 0 OR p.redirect_id IS NOT NULL
+                    OR EXISTS(SELECT 1 FROM people s WHERE s.owner=p.owner AND s.redirect_id=p.id))
+            FROM people p WHERE p.owner=$1
+            """, owner))
+        await using (var reader = await pq.ExecuteReaderAsync(ct))
+            while (await reader.ReadAsync(ct))
+            {
+                var id = reader.GetGuid(0);
+                var root = reader.IsDBNull(1) ? id : reader.GetGuid(1);
+                resolvedRoots[id] = root;
+                if (reader.GetBoolean(2)) pinnedPeople.Add(id);
+            }
+
+        var negativePairs = new HashSet<(Guid Left, Guid Right)>();
+        await using (var nq = Command(c, """
+            SELECT resolve_person(owner, person_id), resolve_person(owner, other_id)
+            FROM negative_matches WHERE owner=$1
+            """, owner))
+        await using (var reader = await nq.ExecuteReaderAsync(ct))
+            while (await reader.ReadAsync(ct))
+                if (!reader.IsDBNull(0) && !reader.IsDBNull(1))
+                    negativePairs.Add((reader.GetGuid(0), reader.GetGuid(1)));
+
+        var exclusionsByTrack = new Dictionary<Guid, HashSet<Guid>>();
+        await using (var eq = Command(c, """
+            SELECT track_id, resolve_person(owner, person_id) FROM track_exclusions WHERE owner=$1
+            """, owner))
+        await using (var reader = await eq.ExecuteReaderAsync(ct))
+            while (await reader.ReadAsync(ct))
+            {
+                if (reader.IsDBNull(1)) continue;
+                var trackId = reader.GetGuid(0);
+                if (!exclusionsByTrack.TryGetValue(trackId, out var set)) exclusionsByTrack[trackId] = set = [];
+                set.Add(reader.GetGuid(1));
+            }
+
+        var nodes = new List<ClusterNode>();
+        var previousPersonByObs = new Dictionary<Guid, Guid?>();
+        var manualTrackObs = new HashSet<Guid>();
+        await using (var oq = Command(c, """
+            SELECT o.id, o.track_id, t.asset_id, o.embedding, o.quality, o.quality_score,
+                   t.manual_override, t.manual_person_id,
+                   CASE WHEN a.observation_id IS NOT NULL THEN a.person_id ELSE o.generated_person_id END
+            FROM observations o
+            JOIN jobs j ON j.id=o.job_id
+            JOIN face_tracks t ON t.id=o.track_id
+            LEFT JOIN auto_cluster_assignments a ON a.observation_id=o.id
+            WHERE o.owner=$1 AND j.pipeline_version=$2 AND j.status='complete' AND o.embedding IS NOT NULL
+              AND NOT EXISTS(SELECT 1 FROM deleted_assets d WHERE d.owner=o.owner AND d.asset_id=t.asset_id)
+            ORDER BY o.id
+            """, owner, Pipeline.Version))
+        await using (var reader = await oq.ExecuteReaderAsync(ct))
+            while (await reader.ReadAsync(ct))
+            {
+                var obsId = reader.GetGuid(0);
+                var trackId = reader.GetGuid(1);
+                var assetId = reader.GetGuid(2);
+                var embedding = reader.GetFieldValue<float[]>(3);
+                if (embedding.Length != Pipeline.EmbeddingDim) continue;
+                var quality = reader.GetString(4);
+                var qualityScore = reader.GetDouble(5);
+                var manualOverride = reader.GetBoolean(6);
+                var manualPerson = reader.IsDBNull(7) ? (Guid?)null : reader.GetGuid(7);
+                var generatedPerson = reader.IsDBNull(8) ? (Guid?)null : reader.GetGuid(8);
+
+                // Tracks explicitly marked unknown by the user stay excluded from clustering.
+                if (manualOverride && manualPerson is null) continue;
+
+                Guid? pinnedPerson = null;
+                Guid? pinnedRoot = null;
+                Guid? autoPerson = null;
+                if (manualOverride && manualPerson is Guid mp)
+                {
+                    pinnedPerson = mp;
+                    pinnedRoot = resolvedRoots.GetValueOrDefault(mp, mp);
+                    manualTrackObs.Add(obsId);
+                }
+                else if (generatedPerson is Guid gp && pinnedPeople.Contains(gp))
+                {
+                    pinnedPerson = gp;
+                    pinnedRoot = resolvedRoots.GetValueOrDefault(gp, gp);
+                }
+                else
+                {
+                    autoPerson = generatedPerson;
+                }
+
+                previousPersonByObs[obsId] = generatedPerson;
+                var excluded = exclusionsByTrack.TryGetValue(trackId, out var set) ? (IReadOnlySet<Guid>)set : new HashSet<Guid>();
+                nodes.Add(new(obsId, trackId, assetId, embedding, quality == "anchor", qualityScore,
+                    pinnedPerson, pinnedRoot, autoPerson, excluded));
+            }
+
+        var plan = ConstrainedGraphClusterer.Cluster(nodes, negativePairs, Pipeline.MinClusterAssets);
+        var createdPeople = new HashSet<Guid>();
+        var touchedPeople = new HashSet<Guid>();
+        var assignedCount = 0;
+
+        foreach (var assignment in plan.Assignments)
+        {
+            if (manualTrackObs.Contains(assignment.ObservationId)) continue;
+            var prev = previousPersonByObs.GetValueOrDefault(assignment.ObservationId);
+            if (assignment.AssignedPersonId is Guid assigned) assignedCount++;
+            if (prev == assignment.AssignedPersonId) continue;
+
+            if (prev is Guid oldPerson) touchedPeople.Add(oldPerson);
+            if (assignment.AssignedPersonId is Guid newPerson)
+            {
+                if (assignment.IsNewPerson && createdPeople.Add(newPerson))
+                    await Execute(c, "INSERT INTO people(id,owner) VALUES($1,$2) ON CONFLICT DO NOTHING", ct, newPerson, owner);
+                var clusterId = await ScalarId(c, """
+                    INSERT INTO generated_clusters(id,owner,pipeline_version,person_id) VALUES($1,$2,$3,$4)
+                    ON CONFLICT(owner,pipeline_version,person_id) DO UPDATE SET person_id=EXCLUDED.person_id RETURNING id
+                    """, ct, Guid.NewGuid(), owner, Pipeline.Version, newPerson);
+                await Execute(c, """
+                    INSERT INTO auto_cluster_assignments(observation_id,owner,pipeline_version,person_id,cluster_id,updated_at)
+                    VALUES($1,$2,$3,$4,$5,now())
+                    ON CONFLICT(observation_id) DO UPDATE
+                    SET person_id=EXCLUDED.person_id, cluster_id=EXCLUDED.cluster_id, updated_at=now()
+                    """, ct, assignment.ObservationId, owner, Pipeline.Version, newPerson, clusterId);
+                touchedPeople.Add(newPerson);
+            }
+            else
+            {
+                await Execute(c, """
+                    INSERT INTO auto_cluster_assignments(observation_id,owner,pipeline_version,person_id,cluster_id,updated_at)
+                    VALUES($1,$2,$3,NULL,NULL,now())
+                    ON CONFLICT(observation_id) DO UPDATE
+                    SET person_id=NULL, cluster_id=NULL, updated_at=now()
+                    """, ct, assignment.ObservationId, owner, Pipeline.Version);
+            }
+        }
+
+        // Remove empty unnamed, unmerged, unreferenced auto-clusters left behind by re-clustering.
+        foreach (var personId in touchedPeople.ToArray())
+        {
+            await Execute(c, """
+                DELETE FROM generated_clusters gc
+                WHERE gc.owner=$1 AND gc.person_id=$2
+                  AND NOT EXISTS(SELECT 1 FROM observations o WHERE o.cluster_id=gc.id)
+                  AND NOT EXISTS(SELECT 1 FROM auto_cluster_assignments a WHERE a.cluster_id=gc.id)
+                """, ct, owner, personId);
+            var removed = await Execute(c, """
+                DELETE FROM people p
+                WHERE p.owner=$1 AND p.id=$2
+                  AND p.name IS NULL AND cardinality(p.aliases)=0 AND p.redirect_id IS NULL
+                  AND NOT EXISTS(SELECT 1 FROM people s WHERE s.owner=p.owner AND s.redirect_id=p.id)
+                  AND NOT EXISTS(SELECT 1 FROM generated_clusters gc WHERE gc.owner=p.owner AND gc.person_id=p.id)
+                  AND NOT EXISTS(SELECT 1 FROM observations o WHERE o.owner=p.owner AND o.generated_person_id=p.id)
+                  AND NOT EXISTS(SELECT 1 FROM auto_cluster_assignments a WHERE a.owner=p.owner AND a.person_id=p.id)
+                  AND NOT EXISTS(SELECT 1 FROM face_tracks t WHERE t.owner=p.owner AND t.manual_person_id=p.id)
+                  AND NOT EXISTS(SELECT 1 FROM negative_matches n WHERE n.owner=p.owner AND (n.person_id=p.id OR n.other_id=p.id))
+                  AND NOT EXISTS(SELECT 1 FROM track_exclusions e WHERE e.owner=p.owner AND e.person_id=p.id)
+                """, ct, owner, personId);
+            if (removed > 0) touchedPeople.Remove(personId);
+        }
+
+        foreach (var personId in touchedPeople)
+            await index.RecomputePersonAsync(c, owner, Pipeline.Version, personId, ct);
+
+        await tx.CommitAsync(ct);
+        return new(createdPeople.Count, assignedCount, plan.UnclusteredCount);
     }
 
     public async Task<IReadOnlyList<FaceJob>> JobsAsync(string owner, Guid? after, int limit, CancellationToken ct)
@@ -364,8 +557,11 @@ public sealed class PostgresFaceRepository(NpgsqlDataSource data, IFaceVectorInd
         var previousPeople = new HashSet<Guid>();
         var excludedPeople = new HashSet<Guid>();
         await using (var prev = Command(c, """
-            SELECT t.manual_override, t.manual_person_id, o.generated_person_id
-            FROM face_tracks t LEFT JOIN observations o ON o.track_id=t.id AND o.owner=t.owner
+            SELECT t.manual_override, t.manual_person_id,
+                   CASE WHEN a.observation_id IS NOT NULL THEN a.person_id ELSE o.generated_person_id END
+            FROM face_tracks t
+            LEFT JOIN observations o ON o.track_id=t.id AND o.owner=t.owner
+            LEFT JOIN auto_cluster_assignments a ON a.observation_id=o.id
             WHERE t.owner=$1 AND t.id=$2
             """, owner, faceId))
         await using (var reader = await prev.ExecuteReaderAsync(ct))
@@ -428,26 +624,38 @@ public sealed class PostgresFaceRepository(NpgsqlDataSource data, IFaceVectorInd
     }
 
     private const string VisibleFaces = """
-        SELECT t.id,t.asset_id,resolve_person(o.owner,CASE WHEN t.manual_override THEN t.manual_person_id ELSE o.generated_person_id END) person,
-          o.x,o.y,o.width,o.height,o.quality,j.source_sha256,o.model_version,o.preprocess_version,o.image_width,o.image_height
-        FROM observations o JOIN face_tracks t ON t.id=o.track_id JOIN jobs j ON j.id=o.job_id
+        SELECT t.id,t.asset_id,
+          resolve_person(o.owner,
+            CASE WHEN t.manual_override THEN t.manual_person_id
+                 WHEN a.observation_id IS NOT NULL THEN a.person_id
+                 ELSE o.generated_person_id END) person,
+          o.x,o.y,o.width,o.height,o.quality,j.source_sha256,o.model_version,o.preprocess_version,o.image_width,o.image_height,
+          o.quality_score,o.embedding_norm,o.pose_score
+        FROM observations o
+        JOIN face_tracks t ON t.id=o.track_id
+        JOIN jobs j ON j.id=o.job_id
+        LEFT JOIN auto_cluster_assignments a ON a.observation_id=o.id
         WHERE o.owner=$1 AND j.pipeline_version=$2 AND j.status='complete'
         """;
 
-    public async Task<IReadOnlyList<Face>> FacesAsync(string owner, Guid? assetId, Guid? personId, Guid? after, int limit, CancellationToken ct)
+    public async Task<IReadOnlyList<Face>> FacesAsync(string owner, Guid? assetId, Guid? personId, Guid? after, int limit,
+        CancellationToken ct, bool? unclustered = null)
     {
         await using var c = await data.OpenConnectionAsync(ct);
         await using var command = Command(c, $"""
             WITH visible AS ({VisibleFaces}) SELECT * FROM visible
             WHERE ($3::uuid IS NULL OR asset_id=$3) AND ($4::uuid IS NULL OR person=resolve_person($1,$4))
+              AND ($7::boolean IS NULL OR ($7 AND person IS NULL) OR (NOT $7 AND person IS NOT NULL))
               AND ($5::uuid IS NULL OR id>$5) ORDER BY id LIMIT $6
-            """, owner, Pipeline.Version, assetId, personId, after, limit);
+            """, owner, Pipeline.Version, assetId, personId, after, limit, unclustered);
         await using var reader = await command.ExecuteReaderAsync(ct);
         var rows = new List<Face>();
         while (await reader.ReadAsync(ct))
             rows.Add(new(reader.GetGuid(0), reader.GetGuid(1), reader.IsDBNull(2) ? null : reader.GetGuid(2),
                 reader.GetDouble(3), reader.GetDouble(4), reader.GetDouble(5), reader.GetDouble(6), reader.GetString(7),
-                reader.GetString(8), reader.GetString(9), reader.GetString(10), reader.GetInt32(11), reader.GetInt32(12)));
+                reader.GetString(8), reader.GetString(9), reader.GetString(10), reader.GetInt32(11), reader.GetInt32(12),
+                reader.GetDouble(13), reader.IsDBNull(14) ? null : reader.GetDouble(14),
+                reader.IsDBNull(15) ? null : reader.GetDouble(15)));
         return rows;
     }
 

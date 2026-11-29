@@ -45,8 +45,9 @@ services:
     build: {context: ., dockerfile: face-inference/Dockerfile}
     environment:
       INFERENCE_KEY: ${FACES_INFERENCE_KEY:?Required}
+      WORKER_MEMORY_MB: "2200"
     read_only: true
-    mem_limit: 1536m
+    mem_limit: 2560m
     cpus: 1.0
     pids_limit: 32
     cap_drop: [ALL]

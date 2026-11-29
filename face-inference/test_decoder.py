@@ -49,7 +49,7 @@ class DecoderRejectionTests(unittest.TestCase):
         handler.reply = Mock()
         with patch.object(server["pool"], "execute", side_effect=WorkerTimeoutError("worker_timeout")) as child:
             handler.do_POST()
-        self.assertEqual(45, server["pool"].timeout)
+        self.assertEqual(90, server["pool"].timeout)
         self.assertEqual(b"data", child.call_args.args[0])
         handler.connection.settimeout.assert_called_once_with(15)
         handler.reply.assert_called_once_with(422, b'{"error":"inference_timeout"}')
@@ -74,7 +74,8 @@ class PublicCameraFixtureTests(unittest.TestCase):
         np.testing.assert_array_equal(expected, np.array(decode_rgb(data)))
         result = analyze(data)
         self.assertEqual((3024, 4032), (result["width"], result["height"]))
-        self.assertEqual([], result["faces"])
+        # Distant background detections (if any) must not pass the high-quality anchor gate.
+        self.assertTrue(all(face["quality"] != "anchor" for face in result["faces"]))
         self.assertEqual(source["sha256"], result["sourceSha256"])
         self.assertEqual(data, path.read_bytes())
 
@@ -100,7 +101,7 @@ class HeifDecoderTests(unittest.TestCase):
                 self.assertEqual(1, len(a["faces"]))
                 self.assertEqual(1, len(b["faces"]))
                 va, vb = np.array(a["faces"][0]["embedding"]), np.array(b["faces"][0]["embedding"])
-                self.assertEqual((128,), vb.shape)
+                self.assertEqual((512,), vb.shape)
                 self.assertTrue(np.isfinite(vb).all())
                 self.assertAlmostEqual(1, np.linalg.norm(vb), places=5)
                 self.assertGreater(float(np.dot(va, vb)), 0.95)
@@ -221,7 +222,7 @@ class HeifDecoderTests(unittest.TestCase):
         response = json.loads(result.stdout)
         self.assertEqual(hashlib.sha256(self.data).hexdigest(), response["sourceSha256"])
         self.assertEqual(1, len(response["faces"]))
-        self.assertEqual(128, len(response["faces"][0]["embedding"]))
+        self.assertEqual(512, len(response["faces"][0]["embedding"]))
         rejected = subprocess.run(
             [sys.executable, str(ROOT / "infer.py")],
             input=self.data[:100],

@@ -25,7 +25,9 @@ public sealed class ActualLocalInference(string root) : IInferenceClient
 {
     public async Task<InferenceResult> AnalyzeAsync(byte[] bytes, CancellationToken ct)
     {
-        var start = new ProcessStartInfo(Path.Combine(root, "face-inference/.venv/bin/python"))
+        var python = Environment.GetEnvironmentVariable("FACES_PYTHON")
+            ?? Path.Combine(root, "face-inference/.venv/bin/python");
+        var start = new ProcessStartInfo(python)
         {
             RedirectStandardInput = true,
             RedirectStandardOutput = true,
@@ -82,13 +84,20 @@ public sealed class RealInferenceTests
                 Assert.Equal(HttpStatusCode.Accepted, (await client.PostAsync($"/v1/faces/jobs/{source.Id}", null)).StatusCode);
                 var job = (await r.ClaimAsync(default))!;
                 Assert.Equal(source.Id, job.AssetId);
-                using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(90));
+                using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(120));
                 await worker.ProcessAsync(job, deadline.Token);
-                var face = Assert.Single(await r.FacesAsync(owner, source.Id, null, null, 100, default));
+            }
+            // After all 6 portraits (3 people x 2 photos each) complete, ARO + Leiden clusters all 3 cleanly.
+            foreach (var fixture in sources.RootElement.EnumerateArray())
+            {
+                var id = fixture.GetProperty("id").GetString()!;
+                var label = fixture.GetProperty("label").GetString()!;
+                var assetId = assets[label].First(aid => !report.Values.Any(v => v.ToString()!.Contains(aid.ToString(), StringComparison.Ordinal)));
+                var face = Assert.Single(await r.FacesAsync(owner, assetId, null, null, 100, default));
                 Assert.NotNull(face.PersonId);
                 if (personIds.TryGetValue(label, out var known)) Assert.Equal(known, face.PersonId);
                 else personIds[label] = face.PersonId.Value;
-                report[id] = new { source.Id, Person = face.PersonId, face.Quality, face.SourceSha256, Status = "complete" };
+                report[id] = new { Id = assetId, Person = face.PersonId, face.Quality, face.QualityScore, face.EmbeddingNorm, face.PoseScore, face.SourceSha256, Status = "complete" };
             }
             Assert.Equal(3, personIds.Values.Distinct().Count());
             Assert.Equal(3, (await r.PeopleAsync(owner, null, 100, null, default)).Count);

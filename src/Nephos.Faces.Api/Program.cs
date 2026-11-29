@@ -12,12 +12,12 @@ builder.Services.AddSingleton<IFaceRepository, PostgresFaceRepository>();
 builder.Services.AddSingleton<FaceAdministrationRepository>();
 builder.Services.AddSingleton<IAnalysisSourceClient, AnalysisSourceClient>();
 builder.Services.AddSingleton<IInferenceClient, InferenceClient>();
-foreach (var (name, setting, timeout) in new[] { ("library", "Services:Library", 10), ("storage", "Services:Storage", 30), ("inference", "Inference:Url", 55) })
+foreach (var (name, setting, timeout) in new[] { ("library", "Services:Library", 10), ("storage", "Services:Storage", 30), ("inference", "Inference:Url", 110) })
     builder.Services.AddHttpClient(name, client =>
     {
         client.BaseAddress = new Uri(builder.Configuration[setting] ?? throw new InvalidOperationException($"{setting} is required."));
         client.Timeout = TimeSpan.FromSeconds(timeout);
-        client.MaxResponseContentBufferSize = name == "inference" ? 1024 * 1024 : Pipeline.MaxBytes;
+        client.MaxResponseContentBufferSize = name == "inference" ? 2 * 1024 * 1024 : Pipeline.MaxBytes;
     }).ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
 if (builder.Configuration.GetValue<bool>("Worker:Enabled")) builder.Services.AddHostedService<FaceWorker>();
 builder.Services.AddHealthChecks().AddCheck<FaceHealth>("faces-postgres");

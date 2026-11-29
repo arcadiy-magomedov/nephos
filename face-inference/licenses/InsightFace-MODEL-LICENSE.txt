@@ -1,0 +1,11 @@
+InsightFace Model Zoo License Notice
+
+Source repository: https://github.com/deepinsight/insightface
+Release asset: https://github.com/deepinsight/insightface/releases/download/model-zoo/buffalo_l.zip
+Extracted model: det_10g.onnx (SCRFD-10G-KPS)
+
+From InsightFace upstream model_zoo/README.md:
+- The InsightFace source code is released under the MIT License.
+- ALL pretrained models provided with InsightFace are available for
+  non-commercial research purposes only, including both automatically
+  and manually downloaded models.

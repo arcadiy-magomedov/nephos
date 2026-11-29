@@ -27,10 +27,10 @@ class ApiVersionTests(unittest.TestCase):
         with patch.dict(os.environ, {"INFERENCE_KEY": "k" * 32}):
             server = runpy.run_path(str(ROOT / "server.py"))
         with (
-            patch.object(
-                Path, "read_text", return_value=json.dumps({"models": [{"file": "fixture", "sha256": "bad"}]})
+            patch.dict(
+                server["run_server"].__globals__,
+                {"verify_models": Mock(side_effect=RuntimeError("Model checksum failed"))},
             ),
-            patch.object(Path, "read_bytes", return_value=b"fixture transport bytes"),
             patch.object(server["pool"], "warm") as warm,
             patch("http.server.ThreadingHTTPServer") as httpd,
             self.assertRaisesRegex(RuntimeError, "checksum"),
@@ -38,6 +38,60 @@ class ApiVersionTests(unittest.TestCase):
             server["run_server"]()
         warm.assert_not_called()
         httpd.assert_not_called()
+
+    def test_manifest_verifier_rejects_missing_or_corrupt_onnx_artifacts(self):
+        import hashlib
+        import tempfile
+
+        from model_manifest import verify_models
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            (base / "models").mkdir()
+            det_bytes = b"det-bytes"
+            dfa_bytes = b"dfa-bytes"
+            rec_bytes = b"rec-bytes"
+            (base / "models/det_10g.onnx").write_bytes(det_bytes)
+            (base / "models/dfa_mobilenet.onnx").write_bytes(dfa_bytes)
+            (base / "models/kprpe_vitb_webface12m.onnx").write_bytes(rec_bytes)
+            manifest = {
+                "detector": {
+                    "file": "det_10g.onnx",
+                    "bytes": len(det_bytes),
+                    "sha256": hashlib.sha256(det_bytes).hexdigest(),
+                },
+                "aligner": {"file": "dfa_mobilenet.onnx"},
+                "recognizer": {"file": "kprpe_vitb_webface12m.onnx"},
+            }
+            manifest_raw = json.dumps(manifest)
+            (base / "models.json").write_text(manifest_raw)
+            manifest_sha = hashlib.sha256(manifest_raw.encode()).hexdigest()
+
+            with self.assertRaisesRegex(RuntimeError, "exported.json"):
+                verify_models(base)
+
+            exported = {
+                "manifestSha256": manifest_sha,
+                "models": [
+                    {"file": "det_10g.onnx", "bytes": len(det_bytes), "sha256": hashlib.sha256(det_bytes).hexdigest()},
+                    {
+                        "file": "dfa_mobilenet.onnx",
+                        "bytes": len(dfa_bytes),
+                        "sha256": hashlib.sha256(dfa_bytes).hexdigest(),
+                    },
+                    {
+                        "file": "kprpe_vitb_webface12m.onnx",
+                        "bytes": len(rec_bytes),
+                        "sha256": hashlib.sha256(rec_bytes).hexdigest(),
+                    },
+                ],
+            }
+            (base / "models/exported.json").write_text(json.dumps(exported))
+            verify_models(base)
+
+            (base / "models/kprpe_vitb_webface12m.onnx").write_bytes(b"corrupt")
+            with self.assertRaisesRegex(RuntimeError, "checksum"):
+                verify_models(base)
 
     def test_v1_and_legacy_routes_share_authentication_and_processing(self):
         for file, setting, header, route in (

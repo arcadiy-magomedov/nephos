@@ -23,9 +23,22 @@ ENV OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1
 EXPOSE 8091
 CMD ["python", "derivative_server.py"]
 
+FROM python:3.12.12-slim@sha256:f3fa41d74a768c2fce8016b98c191ae8c1bacd8f1152870a3f9f87d350920b7c AS model-builder
+WORKDIR /export
+COPY face-inference/requirements-export.txt ./
+RUN pip install --no-cache-dir --extra-index-url https://download.pytorch.org/whl/cpu \
+    -r requirements-export.txt
+COPY face-inference/models.json face-inference/cvlface_arch.py face-inference/download_models.py ./
+COPY face-inference/licenses /opt/models/licenses
+RUN python download_models.py
+
 FROM image-tools AS inference
 USER root
-RUN python download_models.py
+COPY face-inference/requirements-inference.txt ./
+RUN pip install --no-cache-dir --only-binary=:all: -r requirements-inference.txt
+COPY --from=model-builder /export/models /app/models
+COPY --from=model-builder /opt/models/licenses /opt/models/licenses
 USER 65534:65534
+ENV WORKER_MEMORY_MB=2200
 EXPOSE 8090
 CMD ["python", "server.py"]
