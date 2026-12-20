@@ -116,5 +116,8 @@ Byte/count fields are integers; ages are seconds; checkedAt is an ISO timestamp.
   oldestPendingAgeSeconds. Active leases are jobs, not invented worker counts.
 
 Readiness is `/health/ready`; liveness is `/health/live`.
+Catalog `/health/catalog` checks its database independently, including for
+identity-only qualification that deliberately does not start an object store.
 Catalog `/health/objects` checks authenticated access to the configured S3 bucket.
+The combined `/health/ready` still requires both database and object storage.
 No secrets, filesystem paths or arbitrary probe configuration are returned.

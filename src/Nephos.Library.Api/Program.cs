@@ -18,7 +18,7 @@ builder.Services.AddSingleton(_ => NpgsqlDataSource.Create(
     ?? throw new InvalidOperationException("ConnectionStrings:Library is required.")));
 builder.Services.AddSingleton<ILibraryRepository, PostgresLibraryRepository>();
 builder.Services.AddExceptionHandler<PersistenceExceptionHandler>();
-builder.Services.AddHealthChecks().AddCheck<PersistenceHealthCheck>("postgresql");
+builder.Services.AddHealthChecks().AddCheck<PersistenceHealthCheck>("postgresql", tags: ["catalog"]);
 builder.Services.AddHealthChecks().AddCheck<ObjectStorageHealthCheck>("objects", tags: ["objects"]);
 builder.Services.AddSingleton<IAssetRepository, PostgresAssetRepository>();
 builder.Services.AddSingleton(_ => new UploadSizing(builder.Configuration.GetValue("Upload:PartBytes", UploadSizing.MinimumPartBytes)));
@@ -71,6 +71,7 @@ app.UseAuthentication();
 app.UseActiveTokenStatus();
 app.UseAuthorization();
 app.MapServiceHealth();
+app.MapHealthChecks("/health/catalog", new HealthCheckOptions { Predicate = check => check.Tags.Contains("catalog") });
 app.MapHealthChecks("/health/objects", new HealthCheckOptions { Predicate = check => check.Tags.Contains("objects") });
 app.MapAssets();
 app.MapUploads();

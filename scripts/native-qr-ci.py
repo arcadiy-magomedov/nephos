@@ -408,7 +408,7 @@ class Fixture:
         )
 
         def library_ready():
-            with urllib.request.urlopen(f"http://127.0.0.1:{self.api_port}/health/ready", timeout=5) as response:
+            with urllib.request.urlopen(f"http://127.0.0.1:{self.api_port}/health/catalog", timeout=5) as response:
                 return response.status == 200
 
         self.wait("actual Library persistence health", library_ready)

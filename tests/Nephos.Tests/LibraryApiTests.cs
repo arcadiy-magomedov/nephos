@@ -11,18 +11,62 @@ using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Diagnostics.HealthChecks;
 using Microsoft.IdentityModel.Protocols.OpenIdConnect;
 using Microsoft.IdentityModel.Protocols;
 using Microsoft.IdentityModel.Tokens;
 using Nephos.Library.Api.Assets;
 using Nephos.Library.Api.Libraries;
 using Nephos.Library.Api.Analysis;
+using Nephos.ObjectStorage;
 using Npgsql;
 
 namespace Nephos.Tests;
 
 public sealed class LibraryApiTests
 {
+    [Fact]
+    public async Task Catalog_health_checks_persistence_without_constructing_an_object_store()
+    {
+        await using var factory = new ApiFactory();
+        var persistenceChecks = 0;
+        var storageCreations = 0;
+        using var scoped = factory.WithWebHostBuilder(builder => builder.ConfigureServices(services =>
+        {
+            services.Configure<HealthCheckServiceOptions>(options =>
+            {
+                var registration = options.Registrations.Single(check => check.Name == "postgresql");
+                options.Registrations.Remove(registration);
+                options.Registrations.Add(new HealthCheckRegistration(registration.Name,
+                    _ => new PersistenceProbe(() => Interlocked.Increment(ref persistenceChecks)),
+                    registration.FailureStatus, registration.Tags));
+            });
+            services.RemoveAll<IObjectStore>();
+            services.AddSingleton<IObjectStore>(_ =>
+            {
+                Interlocked.Increment(ref storageCreations);
+                throw new InvalidOperationException("Identity qualification has no object-store configuration.");
+            });
+        }));
+        using var client = scoped.CreateClient();
+
+        var response = await client.GetAsync("/health/catalog");
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal("Healthy", await response.Content.ReadAsStringAsync());
+        Assert.Equal(1, persistenceChecks);
+        Assert.Equal(0, storageCreations);
+    }
+
+    private sealed class PersistenceProbe(Action observe) : IHealthCheck
+    {
+        public Task<HealthCheckResult> CheckHealthAsync(HealthCheckContext context, CancellationToken cancellationToken = default)
+        {
+            observe();
+            return Task.FromResult(HealthCheckResult.Healthy());
+        }
+    }
+
     [Fact]
     public async Task Anonymous_requests_are_rejected()
     {
