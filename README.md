@@ -1,6 +1,6 @@
 # Nephos
 
-Self-hosted photo and video backup with a native iOS app, resumable uploads,
+Self-hosted, S3-backed photo and video backup for intranet/Tailscale access, with a native iOS app, resumable uploads,
 Live Photo support, private sharing and optional local face recognition.
 Accounts are created by an administrator; there is no public registration.
 Books, cinema libraries and semantic search are planned, not yet implemented.
@@ -28,6 +28,10 @@ python3.12 scripts/dev-env.py
 This creates local credentials in `.env`. For an existing installation, run
 `python3.12 scripts/upgrade-dev-env.py` instead; existing credentials are kept.
 Set `COMPOSE_PROFILES=""` in `.env` to omit the optional monitoring containers.
+
+The S3 rewrite requires a coordinated backend/iOS upgrade and a fresh development
+deployment. Old filesystem media is not automatically imported; preserve existing
+volumes and follow the [cutover notes](specs/operations.md#development-cutover).
 
 Keep an independent backup of your media and credentials. RAID is not a backup.
 

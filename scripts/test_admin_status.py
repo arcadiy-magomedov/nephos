@@ -49,12 +49,12 @@ class AdminStatusTests(unittest.TestCase):
                 return Mock(json=Mock(return_value={"status": "success", "data": {"result": samples}}))
 
             with self.subTest(value=value, state=state), patch.object(admin_status.requests, "get", side_effect=get):
-                metrics = admin_status.broker_metrics()
+                metrics = admin_status.storage_metrics()
                 self.assertTrue(all(metric["value"] == expected and metric["state"] == state for metric in metrics))
 
     def test_failed_collection_reports_error(self):
         with patch.object(admin_status.requests, "get", side_effect=requests.ConnectionError):
-            self.assertTrue(all(item["state"] == "Collection error" for item in admin_status.broker_metrics()))
+            self.assertTrue(all(item["state"] == "Collection error" for item in admin_status.storage_metrics()))
 
     def test_malformed_metric_samples_are_collection_errors_not_unhandled_exceptions(self):
         for samples in ([{}], [{"value": []}], [{"value": [1]}], [{"value": [1, None]}], [None], "invalid", None):
@@ -64,7 +64,7 @@ class AdminStatusTests(unittest.TestCase):
                 patch.object(admin_status.requests, "get", return_value=Mock(json=Mock(return_value=payload))),
                 self.assertLogs(admin_status.logger, level="WARNING"),
             ):
-                metrics = admin_status.broker_metrics()
+                metrics = admin_status.storage_metrics()
             self.assertTrue(
                 all(metric["state"] == "Collection error" and metric["value"] is None for metric in metrics)
             )
@@ -81,5 +81,5 @@ class AdminStatusTests(unittest.TestCase):
             patch.object(admin_status.requests, "get", side_effect=get),
             self.assertLogs(admin_status.logger, level="WARNING"),
         ):
-            metrics = admin_status.broker_metrics()
+            metrics = admin_status.storage_metrics()
         self.assertTrue(all(metric["state"] == "Collection error" and metric["value"] is None for metric in metrics))

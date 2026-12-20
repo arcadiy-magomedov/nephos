@@ -54,8 +54,9 @@ swift test --package-path ios
 swift test --package-path ios -c release --scratch-path ios/.build-release
 ```
 
-The backend integration runner creates and migrates three fresh databases,
-runs the complete suites and removes its own disposable resources.
+The backend integration runner creates and migrates fresh Catalog/Faces databases,
+starts pinned SeaweedFS, runs the complete suites against real multipart storage,
+and removes its own disposable resources.
 Normal CI uses deterministic inference fixtures, not heavyweight model downloads.
 Real-model evaluation is explicit opt-in; see [face analysis](face-analysis.md).
 The iOS guide covers [simulator and native qualification](ios-client.md#run-and-check).

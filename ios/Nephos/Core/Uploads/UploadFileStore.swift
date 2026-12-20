@@ -52,15 +52,23 @@ actor UploadFileStore {
         }
     }
 
-    func chunk(_ transfer: UploadTransfer, total: Int64) throws -> URL {
+    func chunk(_ transfer: UploadTransfer, chunks: UploadChunk) throws -> URL {
         let file = chunkPath(transfer)
-        if FileManager.default.fileExists(atPath: file.path) { return file }
+        let expected = Int(try chunks.size(part: transfer.part))
+        guard expected == transfer.bytes else {
+            throw ClientError.invalid("The transfer does not match its upload session.")
+        }
+        if FileManager.default.fileExists(atPath: file.path) {
+            let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
+            guard (attributes[.size] as? NSNumber)?.intValue == expected else {
+                throw ClientError.invalid("The staged upload part has an inconsistent length.")
+            }
+            return file
+        }
         let input = try FileHandle(forReadingFrom: original(transfer.resourceID))
         defer { close(input) }
-        try input.seek(toOffset: UInt64(transfer.part) * UInt64(UploadChunk.byteCount))
-        let expected = Int(UploadChunk.size(part: transfer.part, total: total))
-        guard let data = try input.read(upToCount: expected), data.count == expected,
-            expected == transfer.bytes
+        try input.seek(toOffset: UInt64(try chunks.offset(part: transfer.part)))
+        guard let data = try input.read(upToCount: expected), data.count == expected
         else { throw ClientError.invalid("The staged original changed before its chunk could be uploaded.") }
         try data.write(to: file, options: .atomic)
         return file

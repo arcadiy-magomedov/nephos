@@ -1,7 +1,6 @@
 using Nephos.Library.Api.Assets;
 using Nephos.Library.Api.Analysis;
 using Nephos.Library.Api.Sharing;
-using Nephos.ServiceDefaults;
 using Npgsql;
 
 namespace Nephos.Tests;

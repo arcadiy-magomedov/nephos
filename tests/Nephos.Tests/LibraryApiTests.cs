@@ -17,7 +17,6 @@ using Microsoft.IdentityModel.Tokens;
 using Nephos.Library.Api.Assets;
 using Nephos.Library.Api.Libraries;
 using Nephos.Library.Api.Analysis;
-using Nephos.ServiceDefaults;
 using Npgsql;
 
 namespace Nephos.Tests;
@@ -186,18 +185,18 @@ public sealed class LibraryApiTests
     }
 
     [Fact]
-    public async Task Internal_storage_access_and_published_endpoints_require_service_key_and_preserve_predicates()
+    public async Task Retired_storage_authorization_and_readiness_callbacks_are_not_exposed()
     {
         await using var factory = new ApiFactory();
         using var client = factory.CreateClient();
         var libraryId = Guid.NewGuid();
-        Assert.Equal(HttpStatusCode.Unauthorized,
+        Assert.Equal(HttpStatusCode.NotFound,
             (await client.GetAsync($"/internal/v1/storage/access/{libraryId}?subject=known&upload=true")).StatusCode);
-        Assert.Equal(HttpStatusCode.Unauthorized,
+        Assert.Equal(HttpStatusCode.NotFound,
             (await client.GetAsync($"/internal/v1/storage/published/{factory.Assets.AssetId}?subject=known")).StatusCode);
 
         client.DefaultRequestHeaders.Add("X-Nephos-Service-Key", ApiFactory.InternalKey);
-        Assert.Equal(HttpStatusCode.NoContent,
+        Assert.Equal(HttpStatusCode.NotFound,
             (await client.GetAsync($"/internal/v1/storage/access/{libraryId}?subject=known&upload=true")).StatusCode);
         Assert.Equal(HttpStatusCode.NotFound,
             (await client.GetAsync($"/internal/v1/storage/published/{factory.Assets.AssetId}?subject=known")).StatusCode);
@@ -232,6 +231,10 @@ internal sealed class ApiFactory : WebApplicationFactory<Program>
             ["Authentication:IntrospectionClientId"] = "nephos-api-introspection",
             ["Authentication:IntrospectionClientSecret"] = new string('i', 48),
             ["ConnectionStrings:Library"] = "Host=localhost;Database=unused;Username=unused",
+            ["ObjectStorage:Endpoint"] = "http://objects.invalid",
+            ["ObjectStorage:Bucket"] = "test-only",
+            ["ObjectStorage:AccessKey"] = "test-only-key",
+            ["ObjectStorage:SecretKey"] = "test-only-secret",
             ["Services:Key"] = InternalKey
         }));
         builder.ConfigureServices(services =>

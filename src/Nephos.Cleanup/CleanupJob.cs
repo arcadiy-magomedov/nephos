@@ -47,9 +47,6 @@ public sealed class CleanupJob(HttpClient client, IConfiguration configuration, 
                     throw new InvalidDataException("Library returned an invalid cleanup claim.");
                 try
                 {
-                    using (var release = await SendAsync(HttpMethod.Delete, Endpoint("Storage", $"cleanup/{claim.AssetId}"),
-                        new { claim.Subject }, token))
-                        release.EnsureSuccessStatusCode();
                     // Notify every configured downstream domain hook before marking the claim complete.
                     foreach (var hook in AssetCleanupHooks())
                     {
@@ -80,11 +77,11 @@ public sealed class CleanupJob(HttpClient client, IConfiguration configuration, 
         // Run independently of claim availability: released blobs can remain held for days.
         for (var batch = 0; batch < 1000; batch++)
         {
-            using var response = await SendAsync(HttpMethod.Post, Endpoint("Storage", "cleanup/gc"), null, token);
+            using var response = await SendAsync(HttpMethod.Post, Endpoint("Library", "cleanup/gc"), null, token);
             response.EnsureSuccessStatusCode();
             var result = await response.Content.ReadFromJsonAsync<CollectionResult>(token)
-                ?? throw new InvalidDataException("Storage returned an empty GC result.");
-            if (result.Collected is < 0 or > 100) throw new InvalidDataException("Storage returned an invalid GC result.");
+                ?? throw new InvalidDataException("Catalog returned an empty GC result.");
+            if (result.Collected is < 0 or > 100) throw new InvalidDataException("Catalog returned an invalid GC result.");
             if (result.Collected < 100) break;
         }
         if (configuration.GetValue("Cleanup:CompactHistory", false))

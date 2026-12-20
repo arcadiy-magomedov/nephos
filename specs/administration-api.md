@@ -100,20 +100,21 @@ Provider outages retain last-known projections rather than fabricating users.
 
 ## Private summaries
 
-Library, Storage and Faces each expose `/internal/v1/admin/summary` protected by
-their configured `Administration:Key`. Capacity/byte/count fields are integers;
-ages are seconds; checkedAt is an ISO timestamp. Database/filesystem failure is
+Catalog and Faces expose `/internal/v1/admin/summary`; Catalog additionally
+exposes `/internal/v1/admin/storage`, protected by `Administration:Key`.
+Byte/count fields are integers; ages are seconds; checkedAt is an ISO timestamp. Database/provider failure is
 503, never a synthetic zero/healthy response.
 
 - Library: userCount, enabledUserCount, libraryCount, assetCount, sizeBytes,
   operationsPending, operationsFailed, publicationPending, identitySyncedAt.
   Asset counts include retained trash and exclude purged assets.
-- Storage: capacityBytes, freeBytes, usedBytes, blobCount, blobBytes, uploading,
-  verifying, failedLastDay, verificationAgeSeconds, outboxPending. Capacity is
-  the actual mounted filesystem; blob bytes represent deduplicated originals,
-  not previews or the whole filesystem.
+- Catalog storage summary: blobCount, blobBytes, uploading, verifying,
+  failedLastDay, verificationAgeSeconds. Blob bytes describe registered verified
+  originals, not total physical disk usage. Actual capacity/available space come
+  from SeaweedFS metrics; missing observations are shown as unavailable, never zero.
 - Faces: queued, running, complete, noFaces, error, denied, activeLeases,
   oldestPendingAgeSeconds. Active leases are jobs, not invented worker counts.
 
 Readiness is `/health/ready`; liveness is `/health/live`.
+Catalog `/health/objects` checks authenticated access to the configured S3 bucket.
 No secrets, filesystem paths or arbitrary probe configuration are returned.

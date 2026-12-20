@@ -55,6 +55,7 @@ services:
   penpot-mcp:
     image: penpotapp/mcp@sha256:08292a1e3b6e0993a6eae8f6b6f5cdce6aa69023327511400b3dc8dd0f69c8fa
     restart: unless-stopped
+    ports: ["127.0.0.1:4401:4401"]
   penpot-postgres:
     image: postgres:15.15-alpine
     restart: unless-stopped

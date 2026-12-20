@@ -117,13 +117,12 @@ def main():
         assert {r["id"] for r in hold["resources"]} == {primary["assetId"], second["assetId"]}
         assert all(r["available"] and r["holdId"] for r in hold["resources"])
         request(API + "/v1/resource-sets/" + set_id + "/retention", token=other, method="POST", expected=404)
-        original_path = "/data/media/blobs/" + second["sha256"][:2] + "/" + second["sha256"]
-        missing_path = original_path + ".release-smoke"
-        media["compose"]("exec", "-T", "storage-api", "mv", "--", original_path, missing_path)
+        media["compose"]("stop", "objects")
         try:
             request(API + "/v1/resource-sets/" + set_id + "/retention", token=token, method="POST", expected=503)
         finally:
-            media["compose"]("exec", "-T", "storage-api", "mv", "--", missing_path, original_path)
+            media["compose"]("start", "objects")
+            smoke.wait("object storage recovers", lambda: request(API + "/health/storage") == "Healthy")
         print(
             "PASS: incomplete compounds hidden; immutable complete manifest, "
             "all-resource retention and one atomic gallery transition"

@@ -32,7 +32,7 @@
                         serverId: "fixture-server",
                         issuer: origin.appendingPathComponent("realms/nephos").absoluteString,
                         clientId: "nephos-ios", maxUploadBytes: UploadChunk.maximumBytes,
-                        chunkSize: UploadChunk.byteCount),
+                        chunkSize: 5 * 1024 * 1024),
                     allowDevelopmentHTTP: false),
                 subject: "fixture-owner",
                 installationID: UploadIdentity.id(["fixture-installation"]),
@@ -62,29 +62,41 @@
 
     actor UploadPhotoSourceFake: UploadPhotoSource {
         private let candidates: [UploadCandidate]
-        init(_ candidates: [UploadCandidate]) { self.candidates = candidates }
+        private let data: Data?
+        init(_ candidates: [UploadCandidate], data: Data? = nil) {
+            self.candidates = candidates
+            self.data = data
+        }
         func discover(repository: any UploadRepository, scope: String) async throws {
             try await repository.finishDiscovery(candidates, checkpoint: nil, scope: scope)
         }
         func export(item: UploadItem, resource: UploadResource, to file: URL) throws {
-            try Data(
-                repeating: resource.descriptor.isPrimary ? 1 : 2,
-                count: resource.descriptor.isPrimary ? 4 : 16
-            ).write(to: file)
+            let bytes =
+                data
+                ?? Data(
+                    repeating: resource.descriptor.isPrimary ? 1 : 2,
+                    count: resource.descriptor.isPrimary ? 4 : 16)
+            try bytes.write(to: file)
         }
     }
 
     actor UploadRemoteFake: UploadRemote {
         private struct Resource {
             let size: Int64
+            let chunkSize: Int
             var state = "uploading"
             var parts: Set<Int> = []
         }
         private var resources: [UUID: Resource] = [:]
+        private var preferredChunkSize: Int
         private(set) var committed: UploadResourceSetManifest?
+        init(chunkSize: Int = 5 * 1024 * 1024) { preferredChunkSize = chunkSize }
+        func configureChunkSize(_ size: Int) { preferredChunkSize = size }
         func create(_ resource: UploadResource, item: UploadItem, library: UUID) throws -> UploadResourceStatus {
             guard let size = resource.expectedBytes else { throw ClientError.invalid("Missing fixture size.") }
-            if resources[resource.id] == nil { resources[resource.id] = Resource(size: size) }
+            if resources[resource.id] == nil {
+                resources[resource.id] = Resource(size: size, chunkSize: preferredChunkSize)
+            }
             return try status(resource.id)
         }
         func retry(_ resource: UploadResource, item: UploadItem, library: UUID) throws -> UploadResourceStatus {
@@ -92,7 +104,7 @@
         }
         func complete(_ resource: UploadResource) throws -> UploadResourceStatus {
             guard let stored = resources[resource.id],
-                stored.parts.count == UploadChunk.count(size: stored.size)
+                stored.parts.count == (try UploadChunk(total: stored.size, byteCount: stored.chunkSize)).count
             else { throw ClientError.invalid("Fixture chunks are incomplete.") }
             resources[resource.id]?.state = "verifying"
             return try status(resource.id)
@@ -117,17 +129,26 @@
         private func status(_ id: UUID) throws -> UploadResourceStatus {
             guard let resource = resources[id] else { throw ClientError.invalid("Fixture resource missing.") }
             return UploadResourceStatus(
-                id: id, state: resource.state, chunkSize: UploadChunk.byteCount,
+                id: id, state: resource.state, chunkSize: resource.chunkSize,
                 receivedParts: resource.parts.sorted(), assetId: resource.state == "ready" ? id : nil, error: nil)
         }
     }
 
     actor UploadTransportFake: UploadTransport {
         private var transfers: [UUID: UploadTransfer] = [:]
+        private let repository: (any UploadRepository)?
+        private(set) var chunkSizesAtEnqueue: [Int] = []
+        init(repository: (any UploadRepository)? = nil) { self.repository = repository }
         func active() -> [UploadTransfer] { Array(transfers.values) }
-        func enqueue(_ transfer: UploadTransfer, request: URLRequest, file: URL) throws {
+        func enqueue(_ transfer: UploadTransfer, request: URLRequest, file: URL) async throws {
             guard try Data(contentsOf: file).count == transfer.bytes else {
                 throw ClientError.invalid("Fixture upload file has the wrong length.")
+            }
+            if let repository {
+                guard let item = try await repository.item(id: transfer.itemID, scope: transfer.scope),
+                    let chunkSize = item.resources.first(where: { $0.id == transfer.resourceID })?.chunkSize
+                else { throw ClientError.invalid("Upload negotiation was not persisted before enqueue.") }
+                chunkSizesAtEnqueue.append(chunkSize)
             }
             transfers[transfer.id] = transfer
         }

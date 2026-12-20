@@ -35,22 +35,18 @@ public static class TrashEndpoints
         }).RequireAuthorization();
 
         app.MapGet("/v1/trash/{id:guid}/preview", async (Guid id, int? size, HttpContext context,
-            ITrashRepository repository, IHttpClientFactory clients, IConfiguration configuration, CancellationToken token) =>
+            ITrashRepository repository, ObjectMediaService media, CancellationToken token) =>
         {
             context.Response.Headers.CacheControl = "private, no-store";
             if (!PreviewSizes.Supports(size ?? 512))
-                return Results.Problem(statusCode: 400, title: "Preview size must be 512, 1280 or 2560.");
+            {
+                await Results.Problem(statusCode: 400, title: "Preview size must be 512, 1280 or 2560.").ExecuteAsync(context);
+                return;
+            }
             var subject = context.User.FindFirst("sub")?.Value;
-            if (subject is null || await repository.FindAsync(subject, id, token) is null)
-                return Results.NotFound();
-            using var request = new HttpRequestMessage(HttpMethod.Get,
-                $"{configuration["Services:Storage"]}/internal/v1/assets/{id}/preview?size={size ?? 512}");
-            request.Headers.Add("X-Nephos-Service-Key", configuration["Services:Key"]);
-            using var response = await clients.CreateClient("storage").SendAsync(request, token);
-            if (!response.IsSuccessStatusCode) return Results.StatusCode((int)response.StatusCode);
-            context.Response.Headers.XContentTypeOptions = "nosniff";
-            return Results.Bytes(await response.Content.ReadAsByteArrayAsync(token),
-                response.Content.Headers.ContentType?.ToString() ?? "image/jpeg");
+            var asset = subject is null ? null : await repository.FindAsync(subject, id, token);
+            if (asset is null) { context.Response.StatusCode = 404; return; }
+            await media.ServeAsync(context, asset, true, size ?? 512, false, token);
         }).RequireAuthorization();
 
         app.MapInternalV1("/cleanup/claim", ["POST"], async (HttpContext context, IConfiguration configuration,
@@ -73,6 +69,12 @@ public static class TrashEndpoints
         {
             if (!MediaProtocol.IsInternal(context, configuration)) return Results.Unauthorized();
             return Results.Ok(await gallery.CompactHistoryAsync(token));
+        });
+        app.MapInternalV1("/cleanup/gc", ["POST"], async (HttpContext context,
+            IConfiguration configuration, ObjectMediaService media, CancellationToken token) =>
+        {
+            if (!MediaProtocol.IsInternal(context, configuration)) return Results.Unauthorized();
+            return Results.Ok(new { collected = await media.CollectAsync(token) });
         });
     }
 }

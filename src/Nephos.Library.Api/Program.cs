@@ -1,4 +1,5 @@
 using System.Diagnostics.Metrics;
+using Microsoft.AspNetCore.Diagnostics.HealthChecks;
 using Nephos.Library.Api;
 using Nephos.Library.Api.Libraries;
 using Nephos.Library.Api.Assets;
@@ -6,6 +7,8 @@ using Nephos.Library.Api.Administration;
 using Nephos.ServiceDefaults;
 using Nephos.Library.Api.Sharing;
 using Nephos.Library.Api.Analysis;
+using Nephos.Library.Api.Uploads;
+using Nephos.ObjectStorage;
 using Npgsql;
 
 var builder = WebApplication.CreateBuilder(args);
@@ -16,7 +19,21 @@ builder.Services.AddSingleton(_ => NpgsqlDataSource.Create(
 builder.Services.AddSingleton<ILibraryRepository, PostgresLibraryRepository>();
 builder.Services.AddExceptionHandler<PersistenceExceptionHandler>();
 builder.Services.AddHealthChecks().AddCheck<PersistenceHealthCheck>("postgresql");
+builder.Services.AddHealthChecks().AddCheck<ObjectStorageHealthCheck>("objects", tags: ["objects"]);
 builder.Services.AddSingleton<IAssetRepository, PostgresAssetRepository>();
+builder.Services.AddSingleton(_ => new UploadSizing(builder.Configuration.GetValue("Upload:PartBytes", UploadSizing.MinimumPartBytes)));
+builder.Services.AddSingleton<IObjectStore>(_ => new S3ObjectStore(
+    new Uri(builder.Configuration["ObjectStorage:Endpoint"] ?? throw new InvalidOperationException("ObjectStorage:Endpoint is required.")),
+    builder.Configuration["ObjectStorage:Region"] ?? "us-east-1",
+    builder.Configuration["ObjectStorage:Bucket"] ?? throw new InvalidOperationException("ObjectStorage:Bucket is required."),
+    builder.Configuration["ObjectStorage:AccessKey"] ?? throw new InvalidOperationException("ObjectStorage:AccessKey is required."),
+    builder.Configuration["ObjectStorage:SecretKey"] ?? throw new InvalidOperationException("ObjectStorage:SecretKey is required.")));
+builder.Services.AddSingleton<IUploadRepository, PostgresUploadRepository>();
+builder.Services.AddSingleton<IBlobRepository, PostgresBlobRepository>();
+builder.Services.AddSingleton<UploadService>();
+builder.Services.AddSingleton<ObjectMediaService>();
+builder.Services.AddSingleton<PreviewService>();
+builder.WebHost.ConfigureKestrel(options => options.Limits.MaxRequestBodySize = UploadSizing.MaximumPartBytes);
 builder.Services.AddSingleton<ITrashRepository, PostgresTrashRepository>();
 builder.Services.AddSingleton<IGalleryRepository, PostgresGalleryRepository>();
 builder.Services.AddSingleton<IResourceSetRepository, PostgresResourceSetRepository>();
@@ -33,9 +50,14 @@ if (builder.Configuration.GetValue<bool>("Administration:Enabled") &&
     builder.Services.AddHostedService<AdministrationWorker>();
     builder.Services.AddHostedService<IdentityProjectionWorker>();
 }
-builder.Services.AddHttpClient("storage", client => client.Timeout = TimeSpan.FromMinutes(2))
+builder.Services.AddHttpClient("derivatives", client => client.Timeout = TimeSpan.FromSeconds(55))
     .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
-if (builder.Configuration.GetValue<bool>("Worker:Enabled")) builder.Services.AddHostedService<ProjectionWorker>();
+if (builder.Configuration.GetValue<bool>("Worker:Enabled"))
+{
+    builder.Services.AddHostedService<UploadWorker>();
+    builder.Services.AddHostedService<PreviewWorker>();
+    builder.Services.AddHostedService<UploadTelemetry>();
+}
 if (builder.Configuration.GetValue<bool>("Analysis:Enabled"))
 {
     builder.Services.AddHttpClient("faces", client => client.Timeout = TimeSpan.FromSeconds(30))
@@ -49,13 +71,24 @@ app.UseAuthentication();
 app.UseActiveTokenStatus();
 app.UseAuthorization();
 app.MapServiceHealth();
+app.MapHealthChecks("/health/objects", new HealthCheckOptions { Predicate = check => check.Tags.Contains("objects") });
 app.MapAssets();
+app.MapUploads();
 app.MapTrash();
 app.MapGallery();
 app.MapResourceSets();
 app.MapSharing();
 app.MapAnalysis();
-if (builder.Configuration.GetValue<bool>("Administration:Enabled")) app.MapAdministration();
+if (builder.Configuration.GetValue<bool>("Administration:Enabled"))
+{
+    app.MapAdministration();
+    app.MapInternalV1("/admin/storage", ["GET"], async (HttpContext context, IConfiguration configuration,
+        IBlobRepository repository, CancellationToken token) =>
+    {
+        if (!MediaProtocol.IsInternal(context, configuration, "Administration:Key")) return Results.Unauthorized();
+        return Results.Ok(await repository.SummaryAsync(token));
+    });
+}
 
 using var meter = new Meter("Nephos.Library");
 var requests = meter.CreateCounter<long>("nephos.library.list.requests");

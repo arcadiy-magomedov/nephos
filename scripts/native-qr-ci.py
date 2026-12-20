@@ -436,7 +436,7 @@ class Fixture:
         if (
             config_data["issuer"] != self.origin + "/realms/nephos"
             or config_data["clientId"] != "nephos-ios"
-            or config_data["chunkSize"] != 4194304
+            or config_data["chunkSize"] < 5242880
         ):
             raise FixtureError("Real Library configuration violates the native QR contract.")
         public_discovery = self.request(self.origin + "/realms/nephos/.well-known/openid-configuration")

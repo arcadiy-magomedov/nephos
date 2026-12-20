@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""Verify stored operational metrics, evaluated alerts, dashboard, and broker permissions."""
+"""Verify Catalog/S3 operational metrics, evaluated alerts, dashboard, and private routes."""
 
 import json
 import secrets
-import subprocess
 import urllib.parse
 import uuid
 
@@ -23,29 +22,24 @@ expected_services = {
     "nephos-library",
     "nephos-library-worker",
     "nephos-library-admin",
-    "nephos-storage",
-    "nephos-storage-worker",
     "nephos-admin-console",
 }
 smoke.wait(
-    "all six core application service heartbeats, allowing optional services",
+    "all four core application service heartbeats, allowing optional services",
     lambda: (
         expected_services
         <= {row["metric"]["service"] for row in query("time() - max by(service) (nephos_service_heartbeat) < 60")}
     ),
 )
-smoke.wait("fresh storage state sampled through Collector", lambda: query("time() - nephos_storage_sampled_at < 60"))
-smoke.wait("media volume headroom measured", lambda: query("nephos_storage_free_bytes > 0"))
-smoke.wait(
-    "per-queue broker backlog metrics",
-    lambda: len(query('rabbitmq_queue_messages{queue=~"nephos.assets.(ready|dead)"}')) == 2,
-)
+smoke.wait("fresh Catalog upload state", lambda: query("time() - nephos_catalog_sampled_at < 60"))
+smoke.wait("object storage headroom measured", lambda: query('SeaweedFS_volumeServer_resource{type="avail"} > 0'))
+smoke.wait("object provider metrics available", lambda: query('up{job="objects"} == 1'))
 
 
 def evaluated_alerts():
     groups = smoke.request(proxy + "/api/v1/rules", basic=auth)["data"]["groups"]
     alerts = [rule for group in groups for rule in group["rules"]]
-    assert len(alerts) >= 11, "Expected operational alert rules are not loaded"
+    assert len(alerts) >= 8, "Expected operational alert rules are not loaded"
     unhealthy = [(rule["name"], rule["health"], rule.get("lastError")) for rule in alerts if rule["health"] != "ok"]
     assert not unhealthy, unhealthy
     return True
@@ -77,21 +71,9 @@ def complete_trace():
 trace = smoke.wait("administration dependency trace centrally stored", complete_trace)
 serialized = json.dumps(trace)
 assert smoke.ENV["KEYCLOAK_ADMIN_PASSWORD"] not in serialized and smoke.ENV["ADMIN_SERVICE_KEY"] not in serialized
-for user, allowed_read, allowed_write in (
-    ("storage-publisher", "^$", r"^amq\.default$"),
-    ("library-projector", r"^nephos\.assets\.ready$", "^$"),
-):
-    result = subprocess.run(
-        ["docker", "compose", "exec", "-T", "rabbitmq", "rabbitmqctl", "list_user_permissions", user, "--quiet"],
-        cwd=smoke.ROOT,
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    assert f"/\t^$\t{allowed_write}\t{allowed_read}" in result.stdout, "Unexpected worker broker permissions"
 for path in ("/admin/", "/realms/master/", "/metrics", "/internal/administration/users"):
     smoke.request(smoke.API + path, expected=404)
 print(
     "PASS: persisted operational gauges, evaluated alert rules, provisioned dashboard, "
-    "restricted broker identities and private gateway routes"
+    "independent S3 provider health and private gateway routes"
 )

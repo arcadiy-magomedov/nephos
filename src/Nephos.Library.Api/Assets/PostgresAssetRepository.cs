@@ -1,4 +1,3 @@
-using Nephos.ServiceDefaults;
 using Npgsql;
 using NpgsqlTypes;
 
@@ -177,6 +176,14 @@ public sealed class PostgresAssetRepository(NpgsqlDataSource source) : IAssetRep
     {
         await using var connection = await source.OpenConnectionAsync(token);
         await using var transaction = await connection.BeginTransactionAsync(token);
+        if (!await ProjectAsync(connection, transaction, message, token)) return false;
+        await transaction.CommitAsync(token);
+        return true;
+    }
+
+    internal static async Task<bool> ProjectAsync(
+        NpgsqlConnection connection, NpgsqlTransaction transaction, AssetMessage message, CancellationToken token)
+    {
         await using (var membership = PostgresGalleryJournal.Command(connection, transaction,
             "SELECT 1 FROM library_members WHERE library_id=$1 AND subject=$2", message.LibraryId, message.Subject))
             if (await membership.ExecuteScalarAsync(token) is null) return false;
@@ -212,7 +219,6 @@ public sealed class PostgresAssetRepository(NpgsqlDataSource source) : IAssetRep
             await PostgresGalleryJournal.AppendAsync(connection, transaction, message.LibraryId, revision + 1,
                 [(new(message.Id, message.LibraryId, message.FileName, message.MediaType, message.Size, message.Sha256,
                     message.HasPreview, message.CreatedAt), true)], token);
-        await transaction.CommitAsync(token);
         return true;
     }
 }

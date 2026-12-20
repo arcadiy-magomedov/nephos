@@ -1,4 +1,5 @@
 using Nephos.Library.Api.Libraries;
+using Nephos.Library.Api.Assets;
 using Nephos.ServiceDefaults;
 
 namespace Nephos.Library.Api.Analysis;
@@ -35,6 +36,22 @@ public static class AnalysisEndpoints
             if (!MediaProtocol.IsInternal(context, configuration)) return Results.Unauthorized();
             var source = await repository.FindSourceAsync(subject, assetId, token);
             return source is null ? Results.NotFound() : Results.Ok(source);
+        });
+
+        app.MapInternalV1("/analysis/owners/{subject}/assets/{assetId:guid}/original", ["GET"], async (
+            string subject, Guid assetId, HttpContext context, IConfiguration configuration,
+            IAnalysisRepository repository, IAssetRepository assets, ObjectMediaService media, CancellationToken token) =>
+        {
+            context.Response.Headers.CacheControl = "private, no-store";
+            if (!MediaProtocol.IsInternal(context, configuration)) { context.Response.StatusCode = 401; return; }
+            if (await repository.FindSourceAsync(subject, assetId, token) is null)
+            {
+                context.Response.StatusCode = 404;
+                return;
+            }
+            var asset = await assets.FindAsync(subject, assetId, token, owned: true);
+            if (asset is null) { context.Response.StatusCode = 404; return; }
+            await media.ServeAsync(context, asset, false, 512, false, token);
         });
 
         app.MapInternalV1("/analysis/owners/{subject}/assets/authorize", ["POST"], async (

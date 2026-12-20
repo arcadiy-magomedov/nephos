@@ -10,6 +10,7 @@ actor UploadHTTPClient: UploadRemote {
         let size: Int64
         let sha256: String
         let capturedAt: Date?
+        let maxChunkSize: Int
     }
     private struct Libraries: Decodable {
         let items: [UploadLibrary]
@@ -74,7 +75,8 @@ actor UploadHTTPClient: UploadRemote {
         let input = ResourceIntent(
             id: resource.id, libraryId: library, resourceSetId: item.resourceSetID,
             fileName: resource.descriptor.filename, mediaType: resource.descriptor.mediaType,
-            size: size, sha256: hash, capturedAt: item.capturedAt)
+            size: size, sha256: hash, capturedAt: item.capturedAt,
+            maxChunkSize: UploadChunk.maximumPartBytes)
         let status: UploadResourceStatus = try await decode(
             "v1/uploads", method: "POST", body: encoder.encode(input))
         try status.validate(resource: resource)
@@ -100,15 +102,15 @@ actor UploadHTTPClient: UploadRemote {
     }
 
     func uploadRequest(_ resource: UploadResource, part: Int, policy: UploadPolicy) async throws -> URLRequest {
-        guard let size = resource.expectedBytes, (0..<UploadChunk.count(size: size)).contains(part),
-            policy != .disabled
+        let chunks = try resource.chunks()
+        guard (0..<chunks.count).contains(part), policy != .disabled
         else { throw ClientError.invalid("The upload chunk or network policy is invalid.") }
         let saved = try await authorization.credentials()
         guard saved.connection.hasSameIdentity(as: connection) else { throw CancellationError() }
         var request = HTTP.request(
             try url("v1/uploads/\(resource.id.uuidString)/parts/\(part)"), method: "PUT", token: saved.accessToken)
         request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
-        request.setValue(String(UploadChunk.size(part: part, total: size)), forHTTPHeaderField: "Content-Length")
+        request.setValue(String(try chunks.size(part: part)), forHTTPHeaderField: "Content-Length")
         request.allowsCellularAccess = policy == .allNetworks
         request.allowsExpensiveNetworkAccess = policy == .allNetworks
         request.allowsConstrainedNetworkAccess = false

@@ -4,37 +4,33 @@ evaluation_interval: 15s
 tests:
   - interval: 15s
     input_series:
-      - series: 'nephos_storage_free_bytes'
+      - series: 'SeaweedFS_volumeServer_resource{type="avail"}'
         values: '1000000+0x32'
       - series: 'nephos_service_heartbeat{service="nephos-library"}'
         values: '0+0x32'
-      - series: 'rabbitmq_queue_messages{queue="nephos.assets.dead"}'
-        values: '1+0x32'
+      - series: 'up{job="objects"}'
+        values: '0+0x32'
     alert_rule_test:
       - eval_time: 6m
         alertname: NephosStorageHeadroom
         exp_alerts:
-          - exp_labels: {severity: warning}
-            exp_annotations: {summary: "Media volume has less than 5 GiB free; new uploads may be refused safely."}
+          - exp_labels: {severity: warning, type: avail}
+            exp_annotations: {summary: "Object storage has less than 5 GiB available; inspect provider disk usage."}
       - eval_time: 3m
         alertname: NephosServiceMissing
         exp_alerts:
           - exp_labels: {severity: critical, service: nephos-library}
             exp_annotations: {summary: "Application service heartbeat is stale; inspect its container and database connectivity."}
-      - eval_time: 2m
-        alertname: NephosDeadLetters
+      - eval_time: 3m
+        alertname: NephosObjectStorageUnavailable
         exp_alerts:
-          - exp_labels: {severity: warning, queue: nephos.assets.dead}
-            exp_annotations: {summary: "Rejected publications require operator investigation; do not blindly purge or replay."}
+          - exp_labels: {severity: critical, job: objects}
+            exp_annotations: {summary: "Object storage monitoring is unavailable; inspect SeaweedFS."}
   - interval: 15s
     input_series:
       - series: 'nephos_service_heartbeat{service="nephos-library"}'
         values: '0+15x20'
-      - series: 'nephos_service_heartbeat{service="nephos-library-worker"}'
-        values: '0+15x20'
       - series: 'nephos_service_heartbeat{service="nephos-library-admin"}'
-        values: '0+15x20'
-      - series: 'nephos_service_heartbeat{service="nephos-storage"}'
         values: '0+15x20'
       - series: 'nephos_service_heartbeat{service="nephos-admin-console"}'
         values: '0+15x20'
@@ -55,10 +51,6 @@ tests:
       - series: 'nephos_service_heartbeat{service="nephos-library-worker"}'
         values: '0+15x20'
       - series: 'nephos_service_heartbeat{service="nephos-library-admin"}'
-        values: '0+15x20'
-      - series: 'nephos_service_heartbeat{service="nephos-storage"}'
-        values: '0+15x20'
-      - series: 'nephos_service_heartbeat{service="nephos-storage-worker"}'
         values: '0+15x20'
       - series: 'nephos_service_heartbeat{service="nephos-admin-console"}'
         values: '0+15x20'

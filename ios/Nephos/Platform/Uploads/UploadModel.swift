@@ -343,17 +343,20 @@ extension UploadModel {
         if let events {
             for transfer in active { sent[transfer.id] = await events.sent(transfer) }
         }
-        func live(_ saved: UploadItem) -> UploadItem {
+        func live(_ saved: UploadItem) throws -> UploadItem {
             guard !saved.phase.isTerminal else { return saved }
             var item = saved
             for index in item.resources.indices
             where item.resources[index].phase != .ready
                 && item.resources[index].phase != .verifying
             {
-                guard let size = item.resources[index].expectedBytes else { continue }
+                guard let size = item.resources[index].expectedBytes, item.resources[index].chunkSize != nil else {
+                    continue
+                }
                 let resource = item.resources[index]
-                let confirmed = resource.confirmedParts.reduce(Int64(0)) {
-                    $0 + UploadChunk.size(part: $1, total: size)
+                let chunks = try resource.chunks()
+                let confirmed = try resource.confirmedParts.reduce(Int64(0)) {
+                    $0 + (try chunks.size(part: $1))
                 }
                 let transferring = active.filter {
                     $0.itemID == item.id && $0.generation == item.generation && $0.resourceID == resource.id
@@ -372,10 +375,10 @@ extension UploadModel {
         snapshot = UploadSnapshot(
             policy: stored.policy, paused: stored.paused, scanning: stored.scanning, notice: stored.notice,
             batch: stored.batch, succeeded: stored.succeeded, failed: stored.failed,
-            pending: stored.pending.map(live), succeededCount: stored.succeededCount,
+            pending: try stored.pending.map(live), succeededCount: stored.succeededCount,
             failedCount: stored.failedCount, pendingCount: stored.pendingCount)
         thumbnailItems = Dictionary(
-            items.map { ($0.localIdentifier, live($0)) }, uniquingKeysWith: { first, _ in first })
+            try items.map { ($0.localIdentifier, try live($0)) }, uniquingKeysWith: { first, _ in first })
         showsProgress = UploadWakePolicy.showsProgress(for: snapshot.batch, now: evaluatedAt)
         return evaluatedAt
     }

@@ -19,8 +19,8 @@ with path.open("a") as output:
         "IDENTITY_ADMIN_SERVICE_KEY",
         "NEPHOS_PIN_PEPPER",
         "API_INTROSPECTION_CLIENT_SECRET",
-        "BROKER_PUBLISHER_PASSWORD",
-        "BROKER_PROJECTOR_PASSWORD",
+        "S3_ACCESS_KEY",
+        "S3_SECRET_KEY",
     ):
         if name not in existing:
             output.write(f"{name}={secrets.token_hex(24)}\n")

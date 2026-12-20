@@ -63,7 +63,8 @@ struct UploadTransportTests {
             UploadIdentity.resources(
                 scope: destination.scope, candidate: .fixture()
             ).first)
-        resource.expectedBytes = Int64(UploadChunk.byteCount) + 3
+        resource.chunkSize = 5 * 1024 * 1024
+        resource.expectedBytes = 5 * 1024 * 1024 + 3
         resource.sha256 = String(repeating: "a", count: 64)
 
         let request = try await client.uploadRequest(resource, part: 1, policy: .wiFiOnly)
@@ -82,6 +83,82 @@ struct UploadTransportTests {
         await #expect(throws: ClientError.self) {
             try await client.uploadRequest(resource, part: 0, policy: .disabled)
         }
+    }
+
+    @Test
+    func negotiatedChunkSizeIsDurableBeforeEnqueueAndUnchangedOnCoordinatorRestart() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("nephos-negotiation-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let destination = try UploadDestination.fixture()
+        let databaseURL = directory.appendingPathComponent("queue.sqlite")
+        let repository = try SQLiteUploadRepository(url: databaseURL)
+        let remote = UploadRemoteFake(chunkSize: 3)
+        let transport = UploadTransportFake(repository: repository)
+        let source = UploadPhotoSourceFake([.fixture()], data: Data([0, 1, 2, 3]))
+        let coordinator = UploadCoordinator(
+            destination: destination, repository: repository, source: source, client: remote,
+            transport: transport, files: UploadFileStore(directory: directory),
+            events: UploadEventStore(directory: directory))
+        try await repository.setPolicy(.allNetworks, scope: destination.scope)
+
+        try await coordinator.process(discover: true, allowsPreparation: true)
+
+        #expect(await transport.chunkSizesAtEnqueue == [3, 3])
+        #expect(await transport.active().map(\.bytes).sorted() == [1, 3])
+        let restored = try SQLiteUploadRepository(url: databaseURL)
+        let item = try #require(try await restored.snapshot(scope: destination.scope, limit: 10).pending.first)
+        #expect(item.resources.first?.chunkSize == 3)
+        await remote.configureChunkSize(7)
+        let restarted = UploadCoordinator(
+            destination: destination, repository: restored, source: source, client: remote,
+            transport: transport, files: UploadFileStore(directory: directory),
+            events: UploadEventStore(directory: directory))
+
+        try await restarted.process(discover: false, allowsPreparation: true)
+
+        #expect(await transport.active().count == 2)
+        #expect(await transport.chunkSizesAtEnqueue == [3, 3])
+        #expect(try await restored.item(id: item.id, scope: item.scope)?.resources.first?.chunkSize == 3)
+    }
+
+    @Test
+    func negotiatedOffsetsProduceExactSourceSlicesAndChangedSessionSizeIsRejected() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("nephos-parts-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let destination = try UploadDestination.fixture()
+        let repository = try SQLiteUploadRepository(url: directory.appendingPathComponent("queue.sqlite"))
+        let source = UploadPhotoSourceFake([.fixture()], data: Data([0, 1, 2, 3, 4, 5, 6]))
+        try await repository.setPolicy(.allNetworks, scope: destination.scope)
+        try await source.discover(repository: repository, scope: destination.scope)
+        let item = try #require(try await repository.snapshot(scope: destination.scope, limit: 10).pending.first)
+        var resource = try #require(item.resources.first)
+        let files = UploadFileStore(directory: directory)
+        let original = try await files.prepare(resource, item: item, source: source)
+        resource.expectedBytes = original.size
+        resource.sha256 = original.hash
+        resource.chunkSize = 3
+        let chunks = try resource.chunks()
+
+        for part in 0..<chunks.count {
+            let transfer = UploadTransfer(
+                scope: item.scope, itemID: item.id, generation: item.generation,
+                resourceID: resource.id, part: part, bytes: try chunks.size(part: part))
+            let file = try await files.chunk(transfer, chunks: chunks)
+            let start = Int(try chunks.offset(part: part))
+            #expect(try Data(contentsOf: file) == Data((0..<7).map(UInt8.init)[start..<start + Int(transfer.bytes)]))
+        }
+        let changed = UploadResourceStatus(
+            id: resource.id, state: "uploading", chunkSize: 4, receivedParts: [], assetId: nil, error: nil)
+        #expect(throws: ClientError.self) { try changed.validate(resource: resource) }
+    }
+
+    @Test(arguments: [0, -1, UploadChunk.maximumPartBytes + 1])
+    func invalidNegotiationIsRejectedBeforePartArithmetic(_ size: Int) throws {
+        var resource = try #require(UploadIdentity.resources(scope: "fixture", candidate: .fixture()).first)
+        resource.expectedBytes = 7
+        let response = UploadResourceStatus(
+            id: resource.id, state: "uploading", chunkSize: size, receivedParts: [], assetId: nil, error: nil)
+        #expect(throws: ClientError.self) { try response.validate(resource: resource) }
     }
 
     @Test

@@ -15,11 +15,11 @@ public sealed class CleanupJobTests
         using var handler = new Handler(new(Guid.NewGuid(), "owner", Guid.NewGuid()), timedOut: true);
         using var client = new HttpClient(handler);
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Job(client).RunAsync(default));
-        Assert.Contains("POST storage/internal/v1/cleanup/gc", handler.Calls);
+        Assert.Contains("POST library/internal/v1/cleanup/gc", handler.Calls);
     }
 
     [Fact]
-    public async Task Cleanup_releases_exact_claim_then_faces_then_completes_and_collects()
+    public async Task Cleanup_runs_domain_hooks_before_catalog_release_and_collection()
     {
         var claim = new CleanupClaim(Guid.NewGuid(), "owner", Guid.NewGuid());
         using var handler = new Handler(claim);
@@ -28,16 +28,14 @@ public sealed class CleanupJobTests
         Assert.Equal(new[]
         {
             "POST library/internal/v1/cleanup/claim",
-            $"DELETE storage/internal/v1/cleanup/{claim.AssetId}",
             $"DELETE faces/internal/v1/faces/assets/{claim.AssetId}",
             $"POST library/internal/v1/cleanup/{claim.AssetId}/complete",
             "POST library/internal/v1/cleanup/claim",
-            "POST storage/internal/v1/cleanup/gc"
+            "POST library/internal/v1/cleanup/gc"
         }, handler.Calls);
     }
 
     [Theory]
-    [InlineData("storage")]
     [InlineData("faces")]
     [InlineData("library")]
     public async Task Cleanup_failure_never_completes_failed_claim_and_GC_still_runs(string failedService)
@@ -46,7 +44,7 @@ public sealed class CleanupJobTests
         using var client = new HttpClient(handler);
         await Assert.ThrowsAsync<HttpRequestException>(() => Job(client).RunAsync(default));
         Assert.DoesNotContain(handler.Calls, c => c.EndsWith("/complete", StringComparison.Ordinal));
-        Assert.Contains("POST storage/internal/v1/cleanup/gc", handler.Calls);
+        Assert.Contains("POST library/internal/v1/cleanup/gc", handler.Calls);
     }
 
     [Fact]
@@ -56,7 +54,7 @@ public sealed class CleanupJobTests
         using var client = new HttpClient(handler);
         await Job(client).RunAsync(default);
         Assert.Single(handler.Calls, c => c.EndsWith("/complete", StringComparison.Ordinal));
-        Assert.Contains("POST storage/internal/v1/cleanup/gc", handler.Calls);
+        Assert.Contains("POST library/internal/v1/cleanup/gc", handler.Calls);
     }
 
     [Fact]
@@ -69,7 +67,6 @@ public sealed class CleanupJobTests
             new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
             {
                 ["Services:Library"] = "http://library",
-                ["Services:Storage"] = "http://storage",
                 ["Services:Faces"] = "http://faces",
                 ["Cleanup:AssetHooks:0"] = "http://books/internal/v1/books/assets",
                 ["Cleanup:CompactHistory"] = "true",
@@ -84,7 +81,6 @@ public sealed class CleanupJobTests
         new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
         {
             ["Services:Library"] = "http://library",
-            ["Services:Storage"] = "http://storage",
             ["Services:Faces"] = "http://faces",
             ["Services:Key"] = new string('k', 32)
         }).Build(), NullLogger<CleanupJob>.Instance);

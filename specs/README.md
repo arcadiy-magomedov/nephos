@@ -12,6 +12,8 @@ or design assets, not alternative specification locations.
 | [System and UX diagrams](system-and-flows.md) | Current services and major user journeys |
 | [Media platform](000-media-platform.md) | Product requirements and engineering standard |
 | [System architecture](001-system-architecture.md) | Target architecture and service boundaries |
+| [Storage/Catalog decoupling](storage-catalog-decoupling.md) | Accepted ownership boundary, compatibility, migration plan, and enforcement gates |
+| [Object storage evaluation](storage-backend-evaluation.md) | Open-source S3 candidates, integration options, and qualification criteria |
 | [Threat model](002-threat-model.md) | Security boundaries and risks |
 | [Mobile client](003-mobile-client.md) | Mobile requirements and target behavior |
 | [Execution plan](004-mvp-execution-plan.md) | Roadmap and implementation stages |

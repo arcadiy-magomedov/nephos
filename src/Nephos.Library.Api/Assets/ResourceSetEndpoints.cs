@@ -24,7 +24,7 @@ public static class ResourceSetEndpoints
             return manifest is null ? Results.NotFound() : Results.Ok(manifest);
         }).RequireAuthorization();
         app.MapPost("/v1/resource-sets/{id:guid}/retention", async (Guid id, HttpContext context, IResourceSetRepository repository,
-            IHttpClientFactory clients, IConfiguration configuration, CancellationToken token) =>
+            ObjectMediaService media, CancellationToken token) =>
         {
             var subject = context.User.FindFirst("sub")?.Value ?? "";
             var manifest = await repository.FindAsync(subject, id, true, token);
@@ -32,16 +32,11 @@ public static class ResourceSetEndpoints
             var retained = new List<RetainedResource>();
             foreach (var resource in manifest.Resources)
             {
-                using var request = new HttpRequestMessage(HttpMethod.Post,
-                    $"{configuration["Services:Storage"]}/internal/v1/assets/{resource.AssetId}/retention");
-                request.Headers.Add("X-Nephos-Service-Key", configuration["Services:Key"]);
-                using var response = await clients.CreateClient("storage").SendAsync(request, token);
-                response.EnsureSuccessStatusCode();
-                var hold = await response.Content.ReadFromJsonAsync<RetainedResource>(token);
+                var hold = await media.RetainAsync(subject, resource.AssetId, token);
                 if (hold is null || hold.Id != resource.AssetId || hold.Sha256 != resource.Sha256 || hold.Size != resource.Size ||
                     !hold.Available || hold.HoldId == Guid.Empty || hold.RetainedUntil <= DateTimeOffset.UtcNow.AddHours(1) ||
                     hold.Assurance != "single-volume-no-independent-backup")
-                    throw new HttpRequestException("Storage did not provide matching resource retention evidence.");
+                    throw new IOException("Catalog could not establish matching resource retention evidence.");
                 retained.Add(hold);
             }
             if (await repository.FindAsync(subject, id, true, token) is null) return Results.NotFound();

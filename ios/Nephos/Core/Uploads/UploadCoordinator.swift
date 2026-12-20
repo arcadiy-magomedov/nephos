@@ -132,7 +132,12 @@ actor UploadCoordinator {
             try Task.checkCancellation()
             var resource = item.resources[index]
             if let retryAfter = resource.retryAfter, retryAfter > Date() { continue }
-            try await processResource(&resource, item: item, active: &active, policy: policy)
+            do {
+                try await processResource(&resource, item: item, active: &active, policy: policy)
+            } catch {
+                item.resources[index] = resource
+                throw error
+            }
             if resource.phase == .failed {
                 item.resources[index] = resource
                 item.phase = .failed
@@ -189,9 +194,20 @@ extension UploadCoordinator {
         } else {
             status = try await client.create(resource, item: item, library: destination.libraryID)
         }
+        try status.validate(resource: resource)
+        if resource.chunkSize == nil {
+            resource.chunkSize = status.chunkSize
+            var negotiated = item
+            guard let index = negotiated.resources.firstIndex(where: { $0.id == resource.id }) else {
+                throw ClientError.invalid("The upload resource no longer belongs to this item.")
+            }
+            negotiated.resources[index] = resource
+            try await repository.update(negotiated)
+        }
+        let chunks = try resource.chunks()
         resource.needsRestart = false
         resource.confirmedParts = Set(status.receivedParts)
-        resource.receivedBytes = status.receivedBytes(size: size)
+        resource.receivedBytes = try status.receivedBytes(size: size)
         switch status.state {
         case "failed", "cancelled":
             resource.phase = .failed
@@ -203,7 +219,7 @@ extension UploadCoordinator {
         case "verifying":
             resource.phase = .verifying
         default:
-            if resource.confirmedParts.count == UploadChunk.count(size: size) {
+            if resource.confirmedParts.count == chunks.count {
                 _ = try await client.complete(resource)
                 resource.phase = .verifying
             } else {
@@ -219,6 +235,7 @@ extension UploadCoordinator {
         guard let size = resource.expectedBytes else {
             throw ClientError.invalid("The original has not been prepared for upload.")
         }
+        let chunks = try resource.chunks()
         let inFlight = active.filter { $0.resourceID == resource.id && $0.generation == item.generation }
         for transfer in inFlight {
             resource.receivedBytes += await events.sent(transfer)
@@ -227,15 +244,15 @@ extension UploadCoordinator {
         guard active.count < 16 else { return }
         _ = try await files.prepare(resource, item: item, source: source)
         var resourceTasks = inFlight.count
-        for part in 0..<UploadChunk.count(size: size) where active.count < 16 {
+        for part in 0..<chunks.count where active.count < 16 {
             if resourceTasks >= 4 { break }
             if resource.confirmedParts.contains(part) || inFlight.contains(where: { $0.part == part }) {
                 continue
             }
             let transfer = UploadTransfer(
                 scope: item.scope, itemID: item.id, generation: item.generation,
-                resourceID: resource.id, part: part, bytes: UploadChunk.size(part: part, total: size))
-            let file = try await files.chunk(transfer, total: size)
+                resourceID: resource.id, part: part, bytes: try chunks.size(part: part))
+            let file = try await files.chunk(transfer, chunks: chunks)
             let request = try await client.uploadRequest(resource, part: part, policy: policy)
             try Task.checkCancellation()
             guard try await repository.snapshot(scope: item.scope, limit: 0).canTransfer else {

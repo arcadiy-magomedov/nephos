@@ -64,7 +64,7 @@ container. It does **not** make the entire platform complete.
 ## Deployed Library/gateway integration contract
 
 The face service **does not grant authority merely because the caller possesses
-the Storage service key**. The Library and gateway now implement these contracts:
+an internal service key**. Catalog (Library) and the gateway implement these contracts:
 
 1. Faces validates the public JWT and checks enabled membership through
    `GET /internal/v1/analysis/owners/{subject}/access` with the service key.
@@ -88,8 +88,7 @@ the Storage service key**. The Library and gateway now implement these contracts
    ineligible and must not break Library publication; transient failures should
    retry independently. Do not send events for pre-commit hidden companions.
    Library owns a transactional `face_publications` outbox with leases, backoff
-   and idempotent HTTP delivery; this service does not consume
-   the competing `nephos.assets.ready` projection queue.
+   and idempotent HTTP delivery; no RabbitMQ projection queue is involved.
 5. Backfill enumerates Library-owned committed eligible images and sends the
    identical enqueue command. Repeating a backfill does not duplicate work.
    Migration `005_face_publication.sql` initially backfills eligible assets.
@@ -98,8 +97,9 @@ the Storage service key**. The Library and gateway now implement these contracts
 6. Route `/v1/faces/` to `faces-api:8080` in the gateway. Never expose
    `/internal/`, PostgreSQL or `face-inference:8090`.
 
-The Storage peer endpoint is
-`GET /internal/v1/assets/{assetId}/original` with `X-Nephos-Service-Key`.
+The Catalog peer endpoint is
+`GET /internal/v1/analysis/owners/{subject}/assets/{assetId}/original` with
+`X-Nephos-Service-Key`. It rechecks the owner/source before streaming from S3.
 There is no arbitrary path/URL input to either face API or inference.
 Private image processing uses `/v1/infer` and `/v1/render`. Historical paths
 remain aliases of v1 only; see [API compatibility](005-api-compatibility.md)
@@ -343,8 +343,8 @@ JPEG previews with maximum dimensions 512, 1280 and 2560, without upscaling.
 Display previews convert embedded ICC profiles to sRGB before stripping metadata;
 invalid profiles are rejected explicitly. This display-only conversion does not
 change the legacy ML RGB convention or imply HDR/gain-map tone mapping.
-Storage binds responses to the original SHA-256 and caches fixed variants
-atomically. Public `GET /v1/assets/{id}/preview?size=512|1280|2560` applies live
+Catalog binds renderer responses to the original SHA-256 and stores fixed
+variants as S3 objects. Public `GET /v1/assets/{id}/preview?size=512|1280|2560` applies live
 Library authorization; omitting size retains the 512 contract. Unsupported sizes
 fail with 400. Old/missing variants are created on demand. Renderer outages never
 replace or invalidate originals; previews fail explicitly and may be retried.
@@ -404,7 +404,7 @@ python3 scripts/faces-smoke.py
 ```
 
 The smoke verifies real Keycloak JWTs, exact-original uploads,
-hash/storage/RabbitMQ/Library projection, **automatic** indexing, private CPU
+S3 verification and atomic Catalog publication, **automatic** indexing, private CPU
 inference, three expected portrait groups, shared-reader/cross-owner isolation,
 live disablement/membership checks, compound pending/hidden-primary gates and
 correction persistence across actual face-container restarts. It also briefly

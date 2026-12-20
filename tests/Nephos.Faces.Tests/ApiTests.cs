@@ -59,7 +59,6 @@ public sealed class FacesApplication : WebApplicationFactory<Program>
             ["Authentication:IntrospectionClientSecret"] = new string('i', 48),
             ["ConnectionStrings:Faces"] = Environment.GetEnvironmentVariable("FACES_TEST_CONNECTION"),
             ["Services:Library"] = "http://127.0.0.1:1",
-            ["Services:Storage"] = "http://127.0.0.1:1",
             ["Services:Key"] = new string('s', 64),
             ["Inference:Url"] = "http://127.0.0.1:1",
             ["Inference:Key"] = new string('i', 64),
