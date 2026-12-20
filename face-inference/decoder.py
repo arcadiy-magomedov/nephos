@@ -3,7 +3,7 @@
 import io
 import warnings
 
-from PIL import Image, ImageCms, ImageOps, UnidentifiedImageError
+from PIL import Image, ImageOps, UnidentifiedImageError
 from pillow_heif import register_heif_opener
 
 MAX_BYTES = 20 * 1024 * 1024
@@ -58,7 +58,7 @@ def decode_rgb(data):
     return image
 
 
-def decode_working_rgb(data, preview_side=None):
+def decode_working_rgb(data):
     if not data or len(data) > MAX_BYTES:
         raise ImageRejected("payload_limit")
     if data[4:8] == b"ftyp":
@@ -83,18 +83,8 @@ def decode_working_rgb(data, preview_side=None):
                 raise ImageRejected("pixel_limit")
             # Preserve existing embeddings for previously supported inputs. Larger
             # originals get a bounded alignment canvas before any NumPy/OpenCV copy.
-            side = preview_side or (ANALYSIS_MAX_SIDE if original.width * original.height > LEGACY_PIXELS else None)
-            if side is not None:
-                original.thumbnail((side, side), Image.Resampling.LANCZOS, reducing_gap=3.0)
-            if preview_side is not None and original.info.get("icc_profile"):
-                try:
-                    profile = ImageCms.ImageCmsProfile(io.BytesIO(original.info["icc_profile"]))
-                    display = ImageCms.profileToProfile(
-                        original, profile, ImageCms.createProfile("sRGB"), outputMode="RGB"
-                    )
-                except (ImageCms.PyCMSError, OSError, ValueError):
-                    raise ImageRejected("unsupported_color_profile") from None
-                return display, dimensions
+            if original.width * original.height > LEGACY_PIXELS:
+                original.thumbnail((ANALYSIS_MAX_SIDE, ANALYSIS_MAX_SIDE), Image.Resampling.LANCZOS, reducing_gap=3.0)
             return original.convert("RGB"), dimensions
     except ImageRejected:
         raise

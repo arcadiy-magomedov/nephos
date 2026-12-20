@@ -266,7 +266,7 @@ services:
     security_opt: ["no-new-privileges:true"]
 
   image-derivatives:
-    build: {context: ., dockerfile: face-inference/Dockerfile, target: image-tools}
+    build: {context: ., dockerfile: face-inference/Dockerfile, target: renderer}
     environment:
       DERIVATIVE_KEY: ${SERVICE_KEY:?Required}
     networks: [image-private]
@@ -277,7 +277,7 @@ services:
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8091/health',timeout=2)"]
+      test: ["CMD", "curl", "-fsS", "--max-time", "2", "http://127.0.0.1:8091/health"]
       interval: 5s
       timeout: 3s
       retries: 20

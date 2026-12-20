@@ -20,6 +20,15 @@ The private image services expose `/v1/infer` and `/v1/render`; `/infer` and
 identical peer authentication and bounded input/processing. Neither private API
 is published through the internet gateway.
 
+The renderer returns the original v1 JSON by default. Catalog requests
+`Accept: application/vnd.nephos.previews.v1+octet-stream` to avoid Base64.
+The binary body starts with the source SHA-256 (32 raw bytes), the oriented
+width and height and the three JPEG byte lengths (five big-endian 32-bit
+integers). JPEGs follow in 512, 1280, 2560 order. Catalog requires the exact
+media type and content length, at most 12 MiB total and 8 MiB per JPEG, and
+validates the entire bundle before storing any preview. Deploy the renderer
+before or together with Catalog. Public preview responses remain JPEGs.
+
 ## Changes within v1
 
 The development-only S3 cutover has explicit approval to change the chunk contract
@@ -58,8 +67,9 @@ client update path; adding v2 alone does not authorize deleting v1.
 `ApiContractTests` protects the public discovery wire contract, explicit major
 selection, legacy/versioned handler equivalence and shared endpoint filters.
 Analysis/client tests protect peer keys, owner boundaries and versioned URLs.
-`face-inference/test_api_versions.py` exercises both image-service paths and
-rejects unsupported versions before processing. Existing API authorization,
+`face-inference/test_api_versions.py` and `face-inference/test_derivatives.py`
+exercise the inference and renderer paths, including unsupported versions.
+Existing API authorization,
 upload, sharing and native end-to-end tests remain required for affected
 behavior. These checks are not a complete OpenAPI/schema compatibility diff;
 new or changed endpoints need their own request/response contract tests.

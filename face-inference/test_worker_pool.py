@@ -364,24 +364,12 @@ class WorkerPoolTests(unittest.TestCase):
         ),
         "Requires media dependencies and pinned local models",
     )
-    def test_real_inference_and_derivative_workers_reuse_and_handle_errors(self):
+    def test_real_inference_workers_reuse_and_handle_errors(self):
         from PIL import Image
 
         encoded = io.BytesIO()
         Image.new("RGB", (320, 240), "white").save(encoded, format="PNG")
         png_bytes = encoded.getvalue()
-
-        with WorkerPool([sys.executable, str(ROOT / "derivatives.py"), "--worker"], workers=1, timeout=45) as pool:
-            ok1 = pool.execute(png_bytes)
-            bad = pool.execute(b"not an image")
-            ok2 = pool.execute(png_bytes)
-            self.assertTrue(ok1.ok)
-            self.assertFalse(bad.ok)
-            self.assertTrue(ok2.ok)
-            self.assertEqual(ok1.worker_pid, bad.worker_pid)
-            self.assertEqual(ok1.worker_pid, ok2.worker_pid)
-            self.assertEqual({"error": "corrupt_image"}, json.loads(bad.payload))
-            self.assertEqual({"512", "1280", "2560"}, set(json.loads(ok1.payload)["variants"]))
 
         with WorkerPool([sys.executable, str(ROOT / "infer.py"), "--worker"], workers=1, timeout=45) as pool:
             ok1 = pool.execute(png_bytes)

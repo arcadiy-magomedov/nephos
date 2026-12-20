@@ -94,10 +94,7 @@ class ApiVersionTests(unittest.TestCase):
                 verify_models(base)
 
     def test_v1_and_legacy_routes_share_authentication_and_processing(self):
-        for file, setting, header, route in (
-            ("server.py", "INFERENCE_KEY", "X-Nephos-Inference-Key", "infer"),
-            ("derivative_server.py", "DERIVATIVE_KEY", "X-Nephos-Service-Key", "render"),
-        ):
+        for file, setting, header, route in (("server.py", "INFERENCE_KEY", "X-Nephos-Inference-Key", "infer"),):
             with patch.dict(os.environ, {setting: "k" * 32}), patch("http.server.ThreadingHTTPServer"):
                 server = runpy.run_path(str(ROOT / file))
             for path in ("/" + route, "/v1/" + route, "/v2/" + route):
@@ -122,15 +119,6 @@ class ApiVersionTests(unittest.TestCase):
     def test_status_codes_and_worker_count_bounds(self):
         cases = (
             ("server.py", "INFERENCE_KEY", "INFERENCE_WORKERS", 4, "X-Nephos-Inference-Key", "/infer", "inference"),
-            (
-                "derivative_server.py",
-                "DERIVATIVE_KEY",
-                "DERIVATIVE_WORKERS",
-                2,
-                "X-Nephos-Service-Key",
-                "/render",
-                "render",
-            ),
         )
         for file, key_var, workers_var, max_workers, header, route, prefix in cases:
             with (

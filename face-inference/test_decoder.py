@@ -13,7 +13,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import numpy as np
-from decoder import MAX_BYTES, MAX_PIXELS, ImageRejected, decode_rgb
+from decoder import ANALYSIS_MAX_SIDE, MAX_BYTES, MAX_PIXELS, ImageRejected, decode_rgb, decode_working_rgb
 from infer import analyze
 from PIL import Image
 from worker_pool import WorkerTimeoutError
@@ -82,6 +82,26 @@ class PublicCameraFixtureTests(unittest.TestCase):
 
 @unittest.skipUnless((FIXTURES / "provenance.json").exists(), "Run fixtures/generate_heic.py first")
 class HeifDecoderTests(unittest.TestCase):
+    @unittest.skipUnless((FIXTURES / "obama-2009-48mp.heic").exists(), "Generate 48MP HEIC fixture first")
+    def test_large_original_uses_bounded_working_image_and_normalized_original_coordinates(self):
+        data = (FIXTURES / "obama-2009-48mp.heic").read_bytes()
+        working, original = decode_working_rgb(data)
+        self.assertEqual((6048, 8064), original)
+        self.assertLessEqual(max(working.size), ANALYSIS_MAX_SIDE)
+        working.close()
+        result = analyze(data)
+        baseline = analyze((ROOT / "fixtures/photos/obama-2009.jpg").read_bytes())
+        self.assertEqual(original, (result["width"], result["height"]))
+        self.assertEqual(1, len(result["faces"]))
+        face = result["faces"][0]
+        self.assertGreater(float(np.dot(face["embedding"], baseline["faces"][0]["embedding"])), 0.95)
+        for field in ("x", "y", "width", "height"):
+            self.assertAlmostEqual(face[field], baseline["faces"][0][field], delta=0.03)
+        self.assertTrue(0 <= face["x"] * original[0] < original[0])
+        self.assertTrue(0 <= face["y"] * original[1] < original[1])
+        self.assertEqual(hashlib.sha256(data).hexdigest(), result["sourceSha256"])
+        self.assertEqual(data, (FIXTURES / "obama-2009-48mp.heic").read_bytes())
+
     @classmethod
     def setUpClass(cls):
         cls.data = (FIXTURES / "obama-2009.heic").read_bytes()

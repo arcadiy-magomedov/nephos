@@ -258,8 +258,12 @@ def main():
         raw("/v1/uploads/" + image_status["id"] + "/parts/0", token, image, "PUT", 204)
         request(API + "/v1/uploads/" + image_status["id"] + "/complete", token=token, method="POST", expected=202)
         ready(token, image_status["id"])
-        thumbnail, _ = raw("/v1/assets/" + image_status["id"] + "/preview", token)
-        assert thumbnail.startswith(b"\xff\xd8")
+        for size in (512, 1280, 2560):
+            thumbnail, headers = raw(f"/v1/assets/{image_status['id']}/preview?size={size}", token)
+            assert headers["Content-Type"] == "image/jpeg"
+            assert thumbnail.startswith(b"\xff\xd8") and thumbnail.endswith(b"\xff\xd9")
+            assert b"Fixture" not in thumbnail
+        assert raw("/v1/assets/" + image_status["id"] + "/original", token)[0] == image
         first = request(API + "/v1/libraries/" + library + "/assets?limit=1", token=token)
         cursor = first["nextCursor"]
         assert cursor and len(first["items"]) == 1
