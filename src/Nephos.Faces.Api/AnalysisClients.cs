@@ -73,8 +73,9 @@ public sealed class AnalysisSourceClient(IHttpClientFactory factory, IConfigurat
 
     public async Task<byte[]> OriginalAsync(AnalysisSource source, CancellationToken ct)
     {
-        using var request = Internal(HttpMethod.Get, $"/internal/v1/assets/{source.Id}/original");
-        using var response = await factory.CreateClient("storage").SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+        using var request = Internal(HttpMethod.Get,
+            $"/internal/v1/analysis/owners/{Uri.EscapeDataString(source.Subject)}/assets/{source.Id}/original");
+        using var response = await factory.CreateClient("library-media").SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
         response.EnsureSuccessStatusCode();
         if (response.Content.Headers.ContentLength is > Pipeline.MaxBytes) throw new InvalidDataException("payload_limit");
         await using var stream = await response.Content.ReadAsStreamAsync(ct);

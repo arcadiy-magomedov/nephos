@@ -41,7 +41,7 @@ supply a local immutable file, an HTTPS POST/PUT/PATCH request, a stable task UU
 scope, exact byte count and opaque recovery context. The transport preserves the
 request's MIME type, authentication and network policy; missing MIME types default
 to `application/octet-stream`. It does not inspect extensions, decode files,
-require Photos access or apply the media API's 4 MiB chunk / 8 GiB resource limits.
+require Photos access or apply the media API's negotiated chunk / 8 GiB resource limits.
 Empty files are valid at this transport layer.
 
 ```swift
@@ -64,7 +64,8 @@ the generic transport. Background URLSession follows redirects itself, so upload
 endpoints must not redirect; a final cross-origin response is reported as an error.
 
 `MediaUploadTransport`, `UploadCoordinator` and the Photos source are adapters
-above that transport. They apply the existing immutable 4 MiB chunk protocol,
+above that transport. They use `/v1/uploads` with immutable parts and a
+server-negotiated, session-persisted part size (default 5 MiB),
 hash originals, preserve all compound resource bytes/roles and commit the complete
 manifest. The current media API retains its own media-specific validation.
 A Live Photo counts once, and succeeds only after every required resource and

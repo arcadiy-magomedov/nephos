@@ -7,19 +7,19 @@ import secrets
 from pathlib import Path
 
 root = Path(__file__).resolve().parents[1]
-path = root / ".env"
+path = Path(os.environ.get("NEPHOS_ENV_FILE", root / ".env"))
+path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
 names = [
     "POSTGRES_PASSWORD",
     "LIBRARY_OWNER_PASSWORD",
     "LIBRARY_APP_PASSWORD",
-    "STORAGE_OWNER_PASSWORD",
-    "STORAGE_APP_PASSWORD",
+    "S3_ACCESS_KEY",
+    "S3_SECRET_KEY",
     "KEYCLOAK_DB_PASSWORD",
     "KEYCLOAK_ADMIN_PASSWORD",
     "ADMIN_OIDC_CLIENT_SECRET",
     "ADMIN_SESSION_SECRET",
     "ADMIN_SESSION_STORE_PASSWORD",
-    "RABBITMQ_PASSWORD",
     "GRAFANA_PASSWORD",
     "SERVICE_KEY",
     "SERVER_ID",
@@ -27,8 +27,6 @@ names = [
     "IDENTITY_ADMIN_SERVICE_KEY",
     "NEPHOS_PIN_PEPPER",
     "API_INTROSPECTION_CLIENT_SECRET",
-    "BROKER_PUBLISHER_PASSWORD",
-    "BROKER_PROJECTOR_PASSWORD",
 ]
 fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
 with os.fdopen(fd, "w") as output:

@@ -32,7 +32,8 @@ reimplementing identity protocols, storage engines, or ML models.
   S3-compatible object storage, and Azure Blob Storage.
 - Deployment definitions for Docker Compose, Docker Swarm, and Kubernetes/Helm,
   including required dependencies.
-- Publicly reachable user-facing endpoints, with administrator-managed users.
+- Intranet user-facing endpoints reached over Tailscale, with
+  administrator-managed users; public-internet exposure is not a requirement.
 - A dedicated administration console reachable only through the deployment's
   authorized private network, never through the public internet. No specific
   network provider or VPN product is required.
@@ -114,7 +115,7 @@ Supporting documents:
 | R09 | Admit only known, administrator-provisioned users; do not allow public registration. |
 | R10 | Provide a dedicated admin web console for managing users, libraries, and system operations. |
 | R11 | Make administration accessible only through an authorized private network, never through the public internet, independently of hosting environment or networking product. |
-| R12 | Make user-facing services accessible from the public internet through a deployment-configured HTTPS ingress, without requiring a specific tunnel or networking provider. |
+| R12 | Make user-facing services reachable over the deployment's intranet/Tailscale connection through HTTPS ingress; do not require public-internet exposure. |
 | R13 | Implement intent-based, resumable uploads with independently retryable chunks that may arrive out of order. |
 | R14 | Deduplicate identical files using content hashes, supporting an upload shortcut when safe and avoiding duplicate permanent storage, including for large files. |
 | R15 | Track who uploaded each logical asset and enforce ownership and access permissions independently of shared physical storage. |
@@ -145,6 +146,14 @@ Supporting documents:
 Introduce a library service that owns logical media assets, libraries, metadata,
 and access decisions. Store original media through the storage service and
 generate previews and extracted metadata asynchronously.
+
+"Catalog" is the architectural name for this existing library service. Storage
+is a domain-independent byte service: it must not know catalog membership,
+logical assets/resource sets, or gallery readiness, and must not call Catalog
+for authorization or publication checks. See the accepted
+[decoupling plan](storage-catalog-decoupling.md) and
+[object-store evaluation](storage-backend-evaluation.md). Current runtime
+violations are migration work, not the target boundary.
 
 An uploaded original becomes available after integrity verification and
 authorization state are committed. Face recognition, semantic indexing, preview
@@ -214,10 +223,10 @@ Use the following proposed deployment units:
 
 | Component | Ownership |
 |---|---|
-| Public gateway | Public routing, HTTPS integration, request limits |
+| Client gateway | Intranet/Tailscale routing, HTTPS integration, request limits |
 | Authentication server | Identity, credentials, enrollment, login, sessions |
-| Library service | Assets, grants, private cleanup reviews/protections, ordered mutation journal, gallery manifests/deltas, client synchronization, user-facing search orchestration |
-| Storage/upload service | Upload sessions, chunks, immutable blobs, physical references, garbage collection |
+| Catalog (Library service) | Assets, grants, upload sessions, logical references/holds and GC eligibility, private reviews, journal, gallery synchronization, search orchestration |
+| S3 object store (SeaweedFS) | Generic object/multipart persistence and provider durability; no Catalog concepts or callbacks |
 | Face service/workers | Face observations, clustering, person identities, correction history |
 | Search service/workers | Semantic indexing, model generations, vector retrieval, reindex orchestration |
 | Curation service/workers | Cleanup assessments, model generations, scan orchestration |
@@ -225,8 +234,9 @@ Use the following proposed deployment units:
 | ML inference service/workers | Model execution behind controlled processing capacity |
 | Admin console/backend | Private administration UI and orchestration of management APIs |
 
-Supporting infrastructure includes a durable message broker, service persistence,
-private media storage, and a vector database.
+Current infrastructure uses service persistence and private S3 storage. A message
+broker or vector database is a future feature-specific choice, not a requirement
+for upload publication. The custom Storage API/worker and RabbitMQ are retired.
 
 Services communicate through explicit APIs and durable events. No service writes
 directly into another service's database. Expensive processing workers can scale
@@ -238,20 +248,18 @@ notification gateway delivers hints from published revisions; it does not own
 assets, permissions, synchronization history, or independent business state.
 
 ```text
-Public clients -> Public gateway -> Library / Upload APIs
+Intranet clients -> HTTPS gateway -> Catalog / Upload APIs
                          |
                          +-------> Authentication endpoints
 
 Authorized private network -> Private admin gateway -> Admin console/API
 
-Library AssetReady -> Durable broker -> Media workers
-                                    -> Face pipeline -> ML inference
-                                    -> Curation pipeline -> ML inference
-                                    -> Search pipeline -> ML inference
-                                                       -> Vector database
+Catalog durable jobs / outboxes -> Media and Face workers
+                               -> Future Curation / Search workers -> ML / vector adapters
 
 Library search -> Search service
-Library / workers -> Authorized storage APIs
+Catalog -> Small object-storage adapter -> S3 provider
+Other domain workers -> Authorized Catalog media APIs
 
 Library journal -> Gallery projection/publication -> Snapshots + deltas
                                                 -> Notification gateway
@@ -289,15 +297,14 @@ containers on one machine do not provide host-level high availability.
 
 ### 3.5 R05 - Provider-independent media storage
 
-The storage/upload service owns a storage interface and provider-specific
-adapters. Other services use logical blob identifiers and authorized storage APIs,
-never host paths, bucket/container names, or provider SDKs.
+Catalog consumes the small `Nephos.ObjectStorage` interface. Its S3 adapter owns
+provider SDK details; the independently deployed object store owns byte storage.
+There is no custom Storage microservice. Other domains use authorized Catalog
+media APIs, never provider credentials or host paths.
 
 ```text
-Application services -> Storage/upload API -> Storage interface
-                                             |-> Mounted-volume adapter
-                                             |-> S3-compatible adapter
-                                             +-> Azure Blob adapter
+Catalog -> Object storage interface -> S3 adapter -> SeaweedFS
+Other adapters require equivalent contract tests before being claimed supported.
 ```
 
 The interface covers upload creation, staging numbered parts, listing accepted
@@ -554,22 +561,22 @@ load-balancer and ingress configuration.
 Private-network access is necessary but not sufficient: users must still
 authenticate and possess administrator permissions.
 
-### 3.12 R12 - Public user-facing access
+### 3.12 R12 - Intranet user-facing access
 
-Expose required user APIs and login endpoints through deployment-configured
-HTTPS ingress. A reverse proxy, cloud ingress/load balancer, or public tunnel can
-provide this boundary without changing application logic. Tailscale is optional;
-private VPN connectivity alone does not satisfy public reachability.
+Expose required user APIs and login endpoints through HTTPS ingress reachable
+over the intranet/Tailscale connection. The current deployment does not require
+public-internet exposure, a public tunnel, or an internet-facing load balancer.
+Retain trusted HTTPS for the native client; private reachability does not replace
+known-user authentication or media ownership and sharing checks.
 
 Keep databases, brokers, vector engines, storage management, ML endpoints, and
-internal service APIs private. Publicly reachable media endpoints still enforce
-user authentication and authorization; anonymous sharing is not an established
-requirement.
+internal service APIs off the client-facing ingress. Anonymous sharing is not
+an established requirement.
 
-Upload and download URLs must resolve and work from outside the private network.
-If storage remains private, use an authorized streaming data endpoint rather
-than returning a presigned URL with an unreachable internal hostname. Evaluate
-ingress bandwidth and large-video behavior before selecting the ingress approach.
+Upload and download URLs must resolve and work from the client's Tailscale/LAN
+connection. Use an authorized streaming endpoint or properly routed scoped
+transfer URL, never an unreachable Docker hostname. Evaluate ingress bandwidth
+and large-video behavior before selecting the ingress approach.
 
 The same HTTPS ingress supports the R30 notification stream. Configure streaming
 without response buffering, compatible idle timeouts, and bounded connection
@@ -583,17 +590,19 @@ it to the backend's mechanism: staged parts on a mounted volume, S3 multipart
 upload, or Azure block-blob staging and commit. Do not require S3 semantics in
 application logic or couple the client contract to an individual storage vendor.
 
-1. Client sends an authenticated upload intent with destination library, size,
+1. Client sends Catalog an authenticated upload intent with destination library, size,
    idempotency key, and optional whole-file hash.
-2. Server validates permissions and quota, then either performs authorized reuse
-   or creates a session.
-3. Server returns session details, part sizing, expiration, and upload URLs.
+2. Catalog validates domain permissions and quota, persists the intent, then
+   either performs authorized reuse or requests a generic Storage session.
+3. Catalog returns session details, part sizing, expiration, and scoped upload
+   instructions. Storage enforces local session constraints, not membership.
 4. Client uploads numbered parts independently and in any arrival order.
 5. Client retrieves accepted-part state after interruption and retries missing
    or failed parts. Expired upload URLs can be refreshed.
 6. Client requests finalization using the complete part manifest.
-7. Server assembles, verifies, and publishes the asset before announcing it as
-   ready for downstream processing.
+7. Storage verifies the bytes and durably reports a generic stored result.
+   Catalog rechecks publication eligibility and commits the logical asset before
+   announcing it as ready for downstream processing.
 
 Validate part boundaries, lengths, checksums, and manifest completeness. Protect
 part replacement/finalization against conflicting concurrent requests. Persist
@@ -652,7 +661,7 @@ deduplication never implicitly shares media.
 
 ### 3.16 R16 - References and safe deletion
 
-The storage service owns physical blob references and deletion state. Library
+Catalog owns logical blob references, holds and deletion state. Library
 asset creation/deletion coordinates reference acquisition/release through
 idempotent operations and durable events.
 

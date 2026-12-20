@@ -18,22 +18,19 @@ flowchart LR
     subgraph host["Self-hosted Docker Compose deployment"]
         ingress["NGINX media gateway"]
         identity["Keycloak: known users and device sessions"]
-        library["Library API: access, gallery and sharing"]
-        storage["Storage API: uploads and originals"]
-        verifier["Upload verification and publication worker (storage-worker)"]
-        broker["RabbitMQ: durable ready events"]
-        projection["Library worker: projection and face outbox"]
+        library["Catalog (Library API): uploads, access, gallery and sharing"]
+        storage["SeaweedFS: private S3 objects and multipart"]
+        projection["Catalog worker: verification, previews and face outbox"]
         admin["Private admin console"]
         adminapi["Private Library administration"]
         sessions["Valkey: operator sessions"]
         cleanup["Scheduled cleanup"]
-        media[("Media volume: originals and previews")]
+        media[("S3 provider data and metadata volume")]
         renderer["Thumbnail and preview service (image-derivatives)"]
 
         subgraph databases["One PostgreSQL server, separate databases and roles"]
             identitydb[("Keycloak database")]
             librarydb[("Library database")]
-            storagedb[("Storage database")]
         end
 
         subgraph faces["Optional owner-private face service"]
@@ -55,7 +52,6 @@ flowchart LR
     https --> ingress
     ingress --> identity
     ingress --> library
-    ingress --> storage
     ingress -.-> faceapi
     operator --> admin
     admin --> identity
@@ -65,39 +61,32 @@ flowchart LR
     adminapi --> identity
     identity --> identitydb
     library --> librarydb
-    library -->|"authorized content"| storage
-    storage -->|"access check"| library
+    library -->|"S3 adapter: multipart and ranged objects"| storage
     library -->|"live token validation"| identity
-    storage -->|"live token validation"| identity
-    storage --> storagedb
     storage --> media
-    storage --> renderer
-    verifier --> storagedb
-    verifier --> media
-    verifier --> renderer
-    verifier --> broker
-    broker --> projection
+    library --> renderer
     projection --> librarydb
+    projection -->|"S3 completion and whole-file verification"| storage
+    projection --> renderer
     projection -.->|"eligible primary photos"| faceapi
     faceapi --> facedb
     faceapi -->|"owner and asset checks"| library
     faceapi -->|"live token validation"| identity
     faceworker --> facedb
-    faceworker -->|"authorized original"| storage
-    faceworker -->|"owner and source check"| library
+    faceworker -->|"owner checks and authorized original stream"| library
     faceworker --> inference
     cleanup --> library
-    cleanup --> storage
     cleanup -.-> faceapi
     library -.-> collector
-    storage -.-> collector
+    storage -.->|"native provider metrics"| telemetry
     collector --> telemetry
     telemetry --> grafana
 ```
 
 Public ingress never exposes internal APIs or administration. Media authority
-comes from Library references, not a blob hash. Workers have durable database
-outbox state; preview generation never modifies originals. Faces and monitoring
+comes from Library references, not a blob hash. Workers have durable Catalog job/outbox state; preview generation never modifies
+originals. There is no custom Storage API, storage database runtime, or RabbitMQ.
+Faces and monitoring
 are independently optional. Books/cinema apps, semantic search and Kubernetes
 deployment are future work, not hidden services in this diagram.
 
@@ -237,7 +226,7 @@ stateDiagram-v2
     Queued --> Preparing : Active transfers < 16 and network policy allows
     Queued --> Failed : Discovery error [missing/duplicate PhotoKit resources]
 
-    Preparing --> Scheduled : Exported + hashed, upload intent created, chunks enqueued
+    Preparing --> Scheduled : Exported + hashed, server part size persisted, chunks enqueued
     Preparing --> Verifying : All chunks already confirmed or server returned verifying
     Preparing --> Succeeded : All resources ready + resource-set manifest committed
     Preparing --> Failed : Export error, Photos modified/deleted, or non-retryable error
@@ -270,30 +259,28 @@ stateDiagram-v2
 
 ### 3b. Server upload resource and publication
 
-Models `uploads.state` in `PostgresUploadRepository.cs`, `UploadWorker.cs`,
-`ProjectionWorker.cs`, and `PostgresResourceSetRepository.cs`.
+Models `catalog_uploads.state`, native S3 multipart, and Catalog's atomic
+publication in `PostgresUploadRepository.cs` and `UploadWorker.cs`.
 
 ```mermaid
 stateDiagram-v2
-    [*] --> Uploading : POST /v1/uploads [quota + headroom ok, no deleting fence]
-    [*] --> StoredPendingProjection : POST /v1/uploads [same owner/library duplicate with resourceSetId, copies ref + outbox]
-    [*] --> Ready : POST /v1/uploads [standalone duplicate with no resourceSetId, returns existing ID]
-
-    Uploading --> Uploading : PUT /parts/index [immutable 4 MiB chunk, identical retry idempotent]
+    [*] --> Creating : POST /v1/uploads [authorized intent, quota, negotiated size persisted]
+    [*] --> Ready : Authorized standalone duplicate returns existing ID
+    Creating --> Creating : Interrupted creation [repeat identical intent]
+    Creating --> Uploading : Native S3 multipart ID assigned
+    Creating --> Ready : Authorized verified reuse [Catalog reference committed]
+    Creating --> Cancelled : Cancel or idle expiry
+    Uploading --> Uploading : PUT /parts/index [session size, immutable checksum and durable receipt]
     Uploading --> Verifying : POST /complete [all parts present]
-    Uploading --> Failed : DELETE /uploads/id [cancelled by uploader]
-    Uploading --> Failed : Idle > 24h [UploadWorker cleanup]
-
-    Verifying --> Verifying : Verify lease expired [5m lease reclaimed] or blob deleting fence active [lease released]
-    Verifying --> StoredPendingProjection : Length + SHA-256 verified, previews staged, ref + outbox committed
-    Verifying --> Failed : Length or SHA-256 mismatch [UploadConflictException]
-
-    StoredPendingProjection --> StoredPendingProjection : Outbox retry [RabbitMQ unavailable]
-    StoredPendingProjection --> Ready : RabbitMQ confirm + Library ProjectionWorker commits asset [API reports verifying until then]
+    Uploading --> Cancelled : DELETE or idle > 24h
+    Verifying --> Verifying : Dependency failure, expired 20m lease, or old blob deletion fence [bounded retry delay]
+    Verifying --> Ready : Complete S3, verify length and SHA-256, recheck owner, commit asset and reference atomically
+    Verifying --> Failed : Invalid original, missing provider upload, or permission loss
 
     Ready --> VisibleInGallery : Standalone upload OR PUT resource-set manifest commits all constituents [primary visible, companions hidden]
 
-    Failed --> Uploading : POST /retry [clears parts/staging, rechecks quota + headroom]
+    Failed --> Creating : POST /retry [new object attempt, same negotiated size, quota rechecked]
+    Cancelled --> Creating : POST /retry [same upload identity and part size]
 
     VisibleInGallery --> [*]
 ```
@@ -440,7 +427,7 @@ Merging people changes cluster redirects; it does not train the model.
 ## 7. Server deletion, trash retention and physical cleanup state machine
 
 Models `PostgresAssetRepository.DeleteAsync`, `PostgresTrashRepository.cs`,
-`CleanupJob.cs`, and `BlobCleanupRepository.cs`. The current iOS app only
+`CleanupJob.cs`, and `PostgresBlobRepository.cs`. The current iOS app only
 exposes local Photos deletion, not server deletion or trash/restore UI.
 
 ```mermaid
@@ -454,13 +441,14 @@ stateDiagram-v2
     ExpiredPendingCleanup --> PurgeClaimed : CleanupJob POST /cleanup/claim [sets purge_started_at, 10m lease, hidden from /v1/trash]
 
     PurgeClaimed --> PurgeClaimed : Downstream failure or lease expiry [reclaimed after 10m, restore stays 409]
-    PurgeClaimed --> Purged : Storage ref released + Faces/hooks deleted + POST /cleanup/id/complete [purged_at=now]
+    PurgeClaimed --> Purged : Faces/hooks deleted then Catalog completes claim [purged_at=now, blob reference cleared]
 
-    Purged --> BlobRetained : Other blob_references, active upload, retention hold, or unsent outbox exists
+    Purged --> BlobRetained : Other asset references, retention hold, or preview-processing lease exists
     BlobRetained --> BlobRetained : Cleanup GC skips blob until all blockers clear
-    BlobRetained --> BlobDeletingFence : All blockers clear [sets blobs.deleting=true under per-hash lock]
-    Purged --> BlobDeletingFence : No remaining references, holds, active uploads, or unsent outbox
-    BlobDeletingFence --> BlobRemoved : Unlinks original + previews, deletes blobs row, optional history compaction
+    BlobRetained --> BlobDeletingFence : All blockers clear [sets catalog_blobs.deleting=true under row lock]
+    Purged --> BlobDeletingFence : No remaining references, holds or processing leases
+    BlobDeletingFence --> BlobDeletingFence : Provider failure or process restart [retry same immutable object keys]
+    BlobDeletingFence --> BlobRemoved : Delete S3 original and previews, then remove blob metadata
 
     BlobRemoved --> [*]
 ```

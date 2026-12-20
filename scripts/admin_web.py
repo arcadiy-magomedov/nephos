@@ -894,12 +894,12 @@ def overview_page():
         operation["error"] = operation_error(operation.get("errorCode"))
     targets = [
         (
-            os.environ.get("ADMIN_STORAGE_URL", "http://storage-api:8080"),
+            os.environ["LIBRARY_ADMIN_URL"].rstrip("/") + "/internal/v1/admin/storage",
             [
-                ("Media volume capacity", "capacityBytes", "GiB"),
-                ("Available space", "freeBytes", "GiB"),
+                ("Verified originals", "blobCount", "Objects"),
+                ("Verified original bytes", "blobBytes", "GiB"),
                 ("Uploads being verified", "verifying", "Files"),
-                ("Upload publications", "outboxPending", "Messages"),
+                ("Uploads receiving data", "uploading", "Files"),
             ],
         )
     ]
@@ -907,7 +907,7 @@ def overview_page():
     if faces:
         targets.append(
             (
-                faces,
+                faces.rstrip("/") + "/internal/v1/admin/summary",
                 [
                     ("Faces: queued", "queued", "Files"),
                     ("Faces: processing", "running", "Files"),
@@ -919,7 +919,7 @@ def overview_page():
     def read_metrics(target):
         url, definitions = target
         try:
-            data = call(url.rstrip("/") + "/internal/v1/admin/summary", service=True)
+            data = call(url, service=True)
             observed = data["checkedAt"]
             return [
                 {
@@ -949,7 +949,7 @@ def overview_page():
             "state": "No data",
         }
     )
-    metrics.extend(admin_status.broker_metrics())
+    metrics.extend(admin_status.storage_metrics())
     return render_template(
         "overview.html",
         section="overview",

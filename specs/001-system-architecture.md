@@ -13,6 +13,14 @@ Arrows identify logical communication; they do not grant authorization.
 Mobile behavior and unconfirmed UX recommendations are in
 [003 - Native mobile client](003-mobile-client.md).
 
+**Boundary update (2026-12-20):** deployment is intranet/Tailscale. Catalog is the
+existing Library service and owns uploads, references, holds and publication.
+The runtime now uses SeaweedFS directly through a small S3 adapter, without a
+custom Storage API/worker or RabbitMQ. See the
+[accepted decoupling decision](storage-catalog-decoupling.md). The broader search,
+curation, notification and broker nodes below are future concepts, not deployed
+dependencies. Storage never calls Catalog.
+
 ## 2. System and trust boundaries
 
 ```mermaid
@@ -22,9 +30,9 @@ flowchart TB
         admin["Administrator browser"]
     end
 
-    subgraph publicEdge["Public HTTPS boundary"]
-        edge["Public gateway"]
-        login["Public OIDC / enrollment endpoints"]
+    subgraph publicEdge["Client HTTPS boundary: intranet / Tailscale"]
+        edge["Client gateway"]
+        login["OIDC / enrollment endpoints"]
     end
 
     subgraph privateEdge["Authorized private network only"]
@@ -43,14 +51,14 @@ flowchart TB
     end
 
     subgraph services["Private application network: authenticate service calls"]
-        library["Library service: assets, grants, private reviews, journal, sync APIs"]
-        upload["Storage / upload service: sessions, blobs, references, GC"]
+        library["Catalog: assets, grants, uploads, references, holds, journal and sync"]
+        upload["Generic S3 object store"]
         face["Face service: people and manual corrections"]
         search["Search service: generations and vector adapter"]
         curation["Curation service: cleanup assessments and scan generations"]
         publish["Library-owned gallery projection / publisher"]
         notify["Notification gateway: SSE / mobile push hints"]
-        broker["Durable broker: pub/sub and work queues"]
+        broker["Optional future broker"]
         media["Media / verification workers"]
         faceWork["Face pipeline workers"]
         searchWork["Search pipeline workers"]
@@ -59,12 +67,10 @@ flowchart TB
     end
 
     subgraph persistence["Service-owned persistence and private storage"]
-        libdb[("Library DB adapter: assets, grants, reviews, journal, publication state")]
-        updb[("Upload DB adapter: sessions and references")]
+        libdb[("Catalog DB: assets, sessions, references, holds, reviews and journal")]
         facedb[("Face DB adapter: observations and corrections")]
         searchdb[("Search persistence and vector DB adapter")]
         curationdb[("Curation DB adapter: assessments, models, scans")]
-        blobAdapter["Storage adapters: volume / S3 / Azure Blob"]
         objects[("Originals, derivatives, retained gallery metadata")]
     end
 
@@ -82,7 +88,6 @@ flowchart TB
     client -->|"HTTPS APIs and ranged media"| edge
     client -->|"OIDC PIN token exchange and refresh"| login
     library -->|"Per-request token introspection"| idp
-    upload -->|"Per-request token introspection"| idp
     face -->|"Per-request token introspection"| idp
     admin -->|"Private network plus admin authentication"| privateGw
     privateGw --> console
@@ -91,12 +96,10 @@ flowchart TB
     idAdmin --> idp
     idp --> iddb
     console -->|"Management APIs, not direct DB writes"| library
-    console --> upload
     console --> face
     console --> search
     console -->|"Scoped scan management"| curation
     edge --> library
-    edge --> upload
     edge -->|"SSE connection"| notify
     notify -->|"Minimal coalesced hints"| push
     push -->|"Best-effort wake-up"| client
@@ -104,19 +107,17 @@ flowchart TB
     library -->|"Person resolution"| face
     library -->|"Scoped cleanup assessment queries"| curation
     curation -->|"Versioned assessments via owning API"| library
-    library -->|"Acquire / release references"| upload
+    library -->|"S3 adapter: object / multipart operations"| upload
     library --> libdb
-    upload --> updb
     face --> facedb
     search --> searchdb
     curation --> curationdb
     libdb -->|"Committed journal"| publish
     publish -->|"Commit published manifest frontier"| libdb
-    publish -->|"Metadata objects and durable holds"| upload
+    publish -->|"Metadata objects through Catalog's adapter"| upload
     publish -->|"Only published revision hints"| notify
     notify -->|"Subscription authorization"| library
     library -->|"Outbox: committed AssetReady and changes"| broker
-    upload -->|"Verification work and blob lifecycle events"| broker
     broker --> media
     broker --> faceWork
     broker --> searchWork
@@ -128,15 +129,14 @@ flowchart TB
     searchWork --> infer
     curationWork --> infer
     search -->|"Bounded interactive inference scheduling"| infer
-    media -->|"Scoped media reads / writes"| upload
-    faceWork -->|"Scoped media reads"| upload
-    searchWork -->|"Scoped media reads"| upload
-    curationWork -->|"Scoped media reads"| upload
-    upload --> blobAdapter
-    blobAdapter --> objects
+    media -->|"Authorized media operations"| library
+    faceWork -->|"Authorized originals"| library
+    searchWork -->|"Authorized originals"| library
+    curationWork -->|"Authorized originals"| library
+    upload --> objects
 ```
 
-Only user-facing APIs, login, and SSE are routed publicly. No public route reaches
+Only user-facing APIs, login, and future SSE are routed to intranet clients. No client route reaches
 admin endpoints, databases, broker, provider management, or inference. The private
 network is not an administrator role: identities and permissions remain required.
 Login and identity management may be routes of the same identity provider; they
@@ -170,44 +170,22 @@ failure cannot block media operations. Audit and operation journals are separate
 ## 3. Upload, processing, and publication milestones
 
 ```mermaid
-sequenceDiagram
-    actor C as Client
-    participant S as Storage / upload
-    participant B as Durable broker
-    participant V as Verification worker
-    participant L as Library service
-    participant P as Gallery publisher
-    participant N as Notification gateway
-    participant W as Media / face / search / curation workers
-
-    C->>S: Authenticated intent, destination, size, optional hash
-    S->>L: Check destination permissions / authorized reuse
-    L-->>S: Current authorization decision
-    alt Authorized existing content
-        S->>L: Idempotent attachment / reuse workflow
-        L-->>C: Authorized logical asset reference via API response
-    else New upload session
-        S-->>C: Session, part sizing, upload endpoints
-        C->>S: Numbered parts, arbitrary order, retries
-        C->>S: Finalize complete manifest
-        S->>B: Durable verification job
-        S-->>C: Operation accepted, status reference
-        B->>V: Verification job
-        V->>S: Read sealed bytes and commit verified result
-        S->>L: Verified blob ready for idempotent attachment
-        L->>S: Acquire durable asset reference
-        S-->>L: Reference acquired
-    end
-    Note over S,L: Recoverable workflow across owners, no distributed DB transaction
-    L->>L: Commit logical asset and journal / outbox
-    L->>B: AssetReady after library commit
-    B->>W: Independent pipelines with bounded consumers
-    W->>L: Versioned metadata / processing outcomes
-    L->>P: Committed ordered journal changes
-    P->>S: Persist immutable nodes / segments and retention holds
-    P->>L: Atomically publish complete manifest frontier
-    P->>N: Published revision available
-    N-->>C: library.changed hint on authenticated SSE stream
+stateDiagram-v2
+    [*] --> Intent : Client asks Catalog to upload
+    Intent --> Rejected : Invalid input, authorization or quota
+    Intent --> Receiving : Session and server-selected part size persisted
+    Intent --> Published : Authorized verified reuse committed
+    Receiving --> Receiving : Out-of-order parts and identical retries through S3 multipart
+    Receiving --> Cancelled : Cancel or expiry
+    Receiving --> Verifying : Complete manifest sealed
+    Verifying --> Verifying : Dependency failure or recoverable lease expiry
+    Verifying --> Failed : Invalid original or lost authorization
+    Verifying --> Published : Exact bytes verified and Catalog transaction committed
+    Failed --> Intent : Explicit retry with original identity and session part size
+    Published --> Visible : Standalone asset or complete resource-set publication
+    Visible --> [*]
+    Rejected --> [*]
+    Cancelled --> Intent : Explicit retry
 ```
 
 The asynchronous completion/status shape above makes queued verification
@@ -216,9 +194,10 @@ protocol specification. An upload verification event is not `AssetReady`.
 Reusable blobs still require a committed logical asset or an explicitly
 idempotent existing-asset result before downstream processing.
 
-The sequence omits retries for readability, not correctness. Durable workflows,
-reference holds, outboxes, and reconciliation must cover crashes between steps.
-It does not imply the client keeps an HTTP request open during verification.
+Catalog's durable job state covers the gap between S3 completion and database
+commit. Reference acquisition, asset publication and journal updates share one
+Catalog transaction. Previews, faces and future analysis remain independent
+post-publication work; they do not delay accepting an intact original.
 
 ## 4. Versioned browsing and synchronization
 

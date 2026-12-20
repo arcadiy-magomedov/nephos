@@ -76,7 +76,6 @@ services:
       Telemetry__TraceSampleRatio: "1"
       DOTNET_EnableDiagnostics: "0"
       Services__Library: http://library-api:8080
-      Services__Storage: http://storage-api:8080
       Services__Key: ${SERVICE_KEY:?Required}
       Inference__Url: http://face-inference:8090
       Inference__Key: ${FACES_INFERENCE_KEY:?Required}

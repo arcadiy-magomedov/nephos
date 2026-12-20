@@ -11,19 +11,62 @@ using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Diagnostics.HealthChecks;
 using Microsoft.IdentityModel.Protocols.OpenIdConnect;
 using Microsoft.IdentityModel.Protocols;
 using Microsoft.IdentityModel.Tokens;
 using Nephos.Library.Api.Assets;
 using Nephos.Library.Api.Libraries;
 using Nephos.Library.Api.Analysis;
-using Nephos.ServiceDefaults;
+using Nephos.ObjectStorage;
 using Npgsql;
 
 namespace Nephos.Tests;
 
 public sealed class LibraryApiTests
 {
+    [Fact]
+    public async Task Catalog_health_checks_persistence_without_constructing_an_object_store()
+    {
+        await using var factory = new ApiFactory();
+        var persistenceChecks = 0;
+        var storageCreations = 0;
+        using var scoped = factory.WithWebHostBuilder(builder => builder.ConfigureServices(services =>
+        {
+            services.Configure<HealthCheckServiceOptions>(options =>
+            {
+                var registration = options.Registrations.Single(check => check.Name == "postgresql");
+                options.Registrations.Remove(registration);
+                options.Registrations.Add(new HealthCheckRegistration(registration.Name,
+                    _ => new PersistenceProbe(() => Interlocked.Increment(ref persistenceChecks)),
+                    registration.FailureStatus, registration.Tags));
+            });
+            services.RemoveAll<IObjectStore>();
+            services.AddSingleton<IObjectStore>(_ =>
+            {
+                Interlocked.Increment(ref storageCreations);
+                throw new InvalidOperationException("Identity qualification has no object-store configuration.");
+            });
+        }));
+        using var client = scoped.CreateClient();
+
+        var response = await client.GetAsync("/health/catalog");
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal("Healthy", await response.Content.ReadAsStringAsync());
+        Assert.Equal(1, persistenceChecks);
+        Assert.Equal(0, storageCreations);
+    }
+
+    private sealed class PersistenceProbe(Action observe) : IHealthCheck
+    {
+        public Task<HealthCheckResult> CheckHealthAsync(HealthCheckContext context, CancellationToken cancellationToken = default)
+        {
+            observe();
+            return Task.FromResult(HealthCheckResult.Healthy());
+        }
+    }
+
     [Fact]
     public async Task Anonymous_requests_are_rejected()
     {
@@ -186,18 +229,18 @@ public sealed class LibraryApiTests
     }
 
     [Fact]
-    public async Task Internal_storage_access_and_published_endpoints_require_service_key_and_preserve_predicates()
+    public async Task Retired_storage_authorization_and_readiness_callbacks_are_not_exposed()
     {
         await using var factory = new ApiFactory();
         using var client = factory.CreateClient();
         var libraryId = Guid.NewGuid();
-        Assert.Equal(HttpStatusCode.Unauthorized,
+        Assert.Equal(HttpStatusCode.NotFound,
             (await client.GetAsync($"/internal/v1/storage/access/{libraryId}?subject=known&upload=true")).StatusCode);
-        Assert.Equal(HttpStatusCode.Unauthorized,
+        Assert.Equal(HttpStatusCode.NotFound,
             (await client.GetAsync($"/internal/v1/storage/published/{factory.Assets.AssetId}?subject=known")).StatusCode);
 
         client.DefaultRequestHeaders.Add("X-Nephos-Service-Key", ApiFactory.InternalKey);
-        Assert.Equal(HttpStatusCode.NoContent,
+        Assert.Equal(HttpStatusCode.NotFound,
             (await client.GetAsync($"/internal/v1/storage/access/{libraryId}?subject=known&upload=true")).StatusCode);
         Assert.Equal(HttpStatusCode.NotFound,
             (await client.GetAsync($"/internal/v1/storage/published/{factory.Assets.AssetId}?subject=known")).StatusCode);
@@ -232,6 +275,10 @@ internal sealed class ApiFactory : WebApplicationFactory<Program>
             ["Authentication:IntrospectionClientId"] = "nephos-api-introspection",
             ["Authentication:IntrospectionClientSecret"] = new string('i', 48),
             ["ConnectionStrings:Library"] = "Host=localhost;Database=unused;Username=unused",
+            ["ObjectStorage:Endpoint"] = "http://objects.invalid",
+            ["ObjectStorage:Bucket"] = "test-only",
+            ["ObjectStorage:AccessKey"] = "test-only-key",
+            ["ObjectStorage:SecretKey"] = "test-only-secret",
             ["Services:Key"] = InternalKey
         }));
         builder.ConfigureServices(services =>

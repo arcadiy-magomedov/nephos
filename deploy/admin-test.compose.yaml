@@ -30,11 +30,5 @@ services:
   library-admin:
     environment:
       Authentication__Authority: https://localhost:28443/realms/nephos
-  storage-api:
-    environment:
-      Authentication__Authority: https://localhost:28443/realms/nephos
-  storage-worker:
-    environment:
-      Authentication__Authority: https://localhost:28443/realms/nephos
   qualification-edge:
     ports: !override ["127.0.0.1:28443:8443"]

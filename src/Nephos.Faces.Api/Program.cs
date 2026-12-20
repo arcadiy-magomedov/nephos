@@ -12,7 +12,7 @@ builder.Services.AddSingleton<IFaceRepository, PostgresFaceRepository>();
 builder.Services.AddSingleton<FaceAdministrationRepository>();
 builder.Services.AddSingleton<IAnalysisSourceClient, AnalysisSourceClient>();
 builder.Services.AddSingleton<IInferenceClient, InferenceClient>();
-foreach (var (name, setting, timeout) in new[] { ("library", "Services:Library", 10), ("storage", "Services:Storage", 30), ("inference", "Inference:Url", 110) })
+foreach (var (name, setting, timeout) in new[] { ("library", "Services:Library", 10), ("library-media", "Services:Library", 30), ("inference", "Inference:Url", 110) })
     builder.Services.AddHttpClient(name, client =>
     {
         client.BaseAddress = new Uri(builder.Configuration[setting] ?? throw new InvalidOperationException($"{setting} is required."));

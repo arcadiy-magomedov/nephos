@@ -1,4 +1,4 @@
-"""Bounded private service probes and fixed broker telemetry queries."""
+"""Bounded private service probes and object-store capacity telemetry."""
 
 import logging
 import os
@@ -46,8 +46,8 @@ def services():
         ),
         (
             "Storage",
-            "Storage API: database readiness and media volume write check.",
-            os.environ.get("ADMIN_STORAGE_HEALTH_URL", "http://storage-api:8080/health/ready"),
+            "S3 object storage: authenticated bucket readiness through Catalog.",
+            os.environ.get("ADMIN_STORAGE_HEALTH_URL", "http://library-api:8080/health/objects"),
         ),
         (
             "Telemetry",
@@ -83,16 +83,16 @@ def _sample_value(payload):
     return value[1]
 
 
-def broker_metrics():
+def storage_metrics():
     base = os.environ.get("ADMIN_PROMETHEUS_URL", "http://prometheus:9090").rstrip("/")
     definitions = [
-        ("Broker: awaiting delivery", "rabbitmq_queue_messages_ready"),
-        ("Broker: in progress", "rabbitmq_queue_messages_unacked"),
+        ("Object storage capacity", 'SeaweedFS_volumeServer_resource{type="all"}'),
+        ("Object storage available", 'SeaweedFS_volumeServer_resource{type="avail"}'),
     ]
 
     def read(definition):
         label, metric = definition
-        result = {"label": label, "unit": "Messages", "value": None, "state": "No data", "observedAt": None}
+        result = {"label": label, "unit": "GiB", "value": None, "state": "No data", "observedAt": None}
         try:
             response = requests.get(
                 base + "/api/v1/query",
@@ -127,7 +127,10 @@ def broker_metrics():
             if time.time() - timestamp > 60:
                 result["state"] = "Data is stale"
                 return result
-            result.update(value=int(float(value)), observedAt=datetime.fromtimestamp(timestamp, UTC).isoformat())
+            result.update(
+                value=round(int(float(value)) / 1024**3, 2),
+                observedAt=datetime.fromtimestamp(timestamp, UTC).isoformat(),
+            )
         except requests.Timeout:
             logger.warning("Administration metric query timed out", extra={"metric": metric})
             result["state"] = "Timed out"

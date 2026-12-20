@@ -89,10 +89,17 @@ def account():
         )
         yield token, subject, library, uploads
     finally:
-        for upload in uploads:
-            smoke.sql("DELETE FROM assets WHERE id=:'id'::uuid;", id=upload)
         smoke.sql(
             """
+            DELETE FROM catalog_retention_holds WHERE asset_id IN (SELECT id FROM assets WHERE uploaded_by=:'subject');
+            INSERT INTO catalog_object_garbage(object_key)
+                SELECT u.object_key FROM catalog_uploads u WHERE u.subject=:'subject'
+                    AND NOT EXISTS(SELECT 1 FROM catalog_blobs b WHERE b.object_key=u.object_key)
+                ON CONFLICT DO NOTHING;
+            DELETE FROM catalog_upload_parts
+                WHERE upload_id IN (SELECT id FROM catalog_uploads WHERE subject=:'subject');
+            DELETE FROM catalog_uploads WHERE subject=:'subject';
+            DELETE FROM assets WHERE uploaded_by=:'subject';
             DELETE FROM library_members WHERE subject=:'subject';
             DELETE FROM principals WHERE subject=:'subject';
             DELETE FROM libraries WHERE id=:'library'::uuid;
@@ -100,60 +107,7 @@ def account():
             subject=subject,
             library=library,
         )
-        statement = """
-            BEGIN;
-            CREATE TEMP TABLE cleanup_hashes AS SELECT sha256 FROM uploads
-            WHERE subject=:'subject' AND sha256 IS NOT NULL;
-            DELETE FROM retention_holds WHERE asset_id IN (SELECT id FROM uploads WHERE subject=:'subject');
-            DELETE FROM outbox WHERE id IN (SELECT id FROM uploads WHERE subject=:'subject');
-            DELETE FROM upload_parts WHERE upload_id IN (SELECT id FROM uploads WHERE subject=:'subject');
-            DELETE FROM blob_references WHERE asset_id IN (SELECT id FROM uploads WHERE subject=:'subject');
-            DELETE FROM uploads WHERE subject=:'subject';
-            DELETE FROM blobs WHERE sha256 IN (SELECT sha256 FROM cleanup_hashes)
-              AND NOT EXISTS(SELECT 1 FROM blob_references r WHERE r.sha256=blobs.sha256) RETURNING sha256;
-            COMMIT;
-        """
-        result = subprocess.run(
-            [
-                "docker",
-                "compose",
-                "exec",
-                "-T",
-                "postgres",
-                "psql",
-                "-U",
-                "postgres",
-                "-d",
-                "storage",
-                "-v",
-                "ON_ERROR_STOP=1",
-                "-v",
-                f"subject={subject}",
-                "-Atq",
-            ],
-            input=statement,
-            text=True,
-            capture_output=True,
-            check=True,
-            cwd=smoke.ROOT,
-        )
-        for digest in result.stdout.splitlines():
-            assert len(digest) == 64 and all(c in "0123456789abcdef" for c in digest)
-            compose(
-                "exec",
-                "-T",
-                "storage-api",
-                "rm",
-                "-f",
-                "--",
-                "/data/media/blobs/" + digest[:2] + "/" + digest,
-                "/data/media/previews/" + digest[:2] + "/" + digest + ".jpg",
-                "/data/media/previews/" + digest[:2] + "/" + digest + ".1280.jpg",
-                "/data/media/previews/" + digest[:2] + "/" + digest + ".2560.jpg",
-                "/data/media/previews/" + digest + ".jpg",
-                "/data/media/previews/" + digest + ".1280.jpg",
-                "/data/media/previews/" + digest + ".2560.jpg",
-            )
+        compose("run", "--rm", "--no-deps", "cleanup", "Nephos.Cleanup.dll", "--once")
         smoke.wait(
             "identity available for fixture cleanup",
             lambda: request(smoke.IDENTITY + "/realms/nephos/.well-known/openid-configuration"),
@@ -185,7 +139,7 @@ def ready(token, identifier):
             raise RuntimeError("Verification failed: " + str(state["error"]))
         return state if state["state"] == "ready" else None
 
-    return smoke.wait("asset committed through verification/outbox/RabbitMQ/projection", check, timeout=120)
+    return smoke.wait("S3 original verified and atomically published by Catalog", check, timeout=120)
 
 
 def png():
@@ -206,7 +160,7 @@ def main():
     smoke.wait("storage ready", lambda: request(API + "/health/storage") == "Healthy")
     smoke.wait("identity ready", lambda: request(smoke.IDENTITY + "/realms/nephos/.well-known/openid-configuration"))
     config = request(API + "/v1/config")
-    assert config["chunkSize"] == 4194304 and config["serverId"]
+    assert config["chunkSize"] > 0 and config["serverId"]
     with account() as (token, subject, library, uploads), account() as (other, _, other_library, other_uploads):
         data = secrets.token_bytes(2 * config["chunkSize"] + 17)
         value, status = intent(token, library, uploads, data, captured_at="2018-02-03T12:00:00Z")
@@ -216,17 +170,18 @@ def main():
         request(API + path, token=other, expected=404)
         request(API + "/v1/uploads", token=other, data={**value, "id": str(uuid.uuid4())}, expected=403)
         request(API + path + "/complete", token=token, method="POST", expected=409)
-        chunks = [data[i : i + config["chunkSize"]] for i in range(0, len(data), config["chunkSize"])]
+        chunk_size = status["chunkSize"]
+        chunks = [data[i : i + chunk_size] for i in range(0, len(data), chunk_size)]
         raw(path + "/parts/1", token, chunks[1], "PUT", 204)
         raw(path + "/parts/1", token, chunks[1], "PUT", 204)
         raw(path + "/parts/1", token, bytes([chunks[1][0] ^ 1]) + chunks[1][1:], "PUT", 409)
-        compose("restart", "storage-api")
+        compose("restart", "library-api", "objects")
         smoke.wait("upload API recovers after restart", lambda: request(API + "/health/storage") == "Healthy")
         resumed = request(API + path, token=token)
-        assert resumed["receivedParts"] == [1]
+        assert resumed["receivedParts"] == [1] and resumed["chunkSize"] == chunk_size
         for part in (2, 0):
             raw(path + "/parts/" + str(part), token, chunks[part], "PUT", 204)
-        compose("stop", "rabbitmq")
+        compose("stop", "library-worker")
         trace_id = uuid.uuid4().hex
         try:
             request(
@@ -239,7 +194,7 @@ def main():
             assert request(API + path, token=token)["state"] == "verifying"
             request(API + "/v1/assets/" + identifier + "/original", token=token, expected=404)
         finally:
-            compose("start", "rabbitmq")
+            compose("start", "library-worker")
         ready(token, identifier)
 
         def trace_complete():
@@ -248,9 +203,9 @@ def main():
                 basic="admin:" + smoke.ENV["GRAFANA_PASSWORD"],
             )
             text = json.dumps(trace)
-            return "verify original" in text and "project verified asset" in text and "publish verified asset" in text
+            return "verify and publish original" in text
 
-        smoke.wait("trace follows HTTP, durable verification, RabbitMQ and projection", trace_complete)
+        smoke.wait("trace follows HTTP and durable S3 verification", trace_complete)
         original, _ = raw("/v1/assets/" + identifier + "/original", token)
         assert original == data
         partial, headers = raw(
@@ -267,7 +222,7 @@ def main():
         )
         assert request(API + "/v1/uploads", token=token, data={**value, "id": str(uuid.uuid4())})["id"] == identifier
         print(
-            "PASS: out-of-order immutable chunks, restart/resume, broker recovery, "
+            "PASS: negotiated immutable chunks, API/provider restart, durable worker recovery, "
             "exact original/range, isolation and retention"
         )
 
@@ -288,9 +243,9 @@ def main():
                 "-U",
                 "postgres",
                 "-d",
-                "storage",
+                "library",
                 "-Atc",
-                "SELECT count(*) FROM blobs WHERE sha256='" + value["sha256"] + "'",
+                "SELECT count(*) FROM catalog_blobs WHERE sha256='" + value["sha256"] + "'",
             ],
             cwd=smoke.ROOT,
             text=True,
@@ -324,6 +279,40 @@ def main():
         assert days["items"] == [{"date": "2020-05-06", "count": 1}]
         request(API + "/v1/libraries/" + library + "/assets", token=other, expected=404)
         print("PASS: real PNG preview, capture-date chronology, layered counts, pages and cross-library authorization")
+
+        video = subprocess.check_output(
+            [
+                "docker",
+                "compose",
+                "exec",
+                "-T",
+                "library-worker",
+                "ffmpeg",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=red:s=16x16:d=0.2",
+                "-c:v",
+                "libx264",
+                "-f",
+                "mp4",
+                "-movflags",
+                "frag_keyframe+empty_moov",
+                "pipe:1",
+            ],
+            cwd=smoke.ROOT,
+        )
+        _, video_status = intent(token, library, uploads, video, "video/mp4")
+        raw("/v1/uploads/" + video_status["id"] + "/parts/0", token, video, "PUT", 204)
+        request(API + "/v1/uploads/" + video_status["id"] + "/complete", token=token, method="POST", expected=202)
+        ready(token, video_status["id"])
+        smoke.wait(
+            "S3 video renders through bounded codec scratch without changing the original",
+            lambda: raw("/v1/assets/" + video_status["id"] + "/preview", token)[0].startswith(b"\xff\xd8"),
+        )
+        assert raw("/v1/assets/" + video_status["id"] + "/original", token)[0] == video
 
         _bad, bad_status = intent(token, library, uploads, b"expected")
         raw("/v1/uploads/" + bad_status["id"] + "/parts/0", token, b"tampered", "PUT", 204)

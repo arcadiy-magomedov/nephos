@@ -10,15 +10,15 @@ struct UploadTransfer: Codable, Equatable, Identifiable, Sendable {
 
     var id: UUID {
         UploadIdentity.id([
-            "nephos-transfer-v1", scope, itemID.uuidString, generation.uuidString,
+            "nephos-transfer-v2", scope, itemID.uuidString, generation.uuidString,
             resourceID.uuidString, String(part),
         ])
     }
 
     var isValid: Bool {
         !scope.isEmpty && scope.count <= 256 && part >= 0
-            && part < UploadChunk.count(size: UploadChunk.maximumBytes)
-            && bytes > 0 && bytes <= UploadChunk.byteCount
+            && part < UploadChunk.maximumParts
+            && bytes > 0 && bytes <= UploadChunk.maximumPartBytes
     }
 
     func taskDescription() throws -> String {

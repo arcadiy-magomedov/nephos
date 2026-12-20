@@ -2,6 +2,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\Nephos.ServiceDefaults\Nephos.ServiceDefaults.csproj" />
+    <ProjectReference Include="..\Nephos.ObjectStorage\Nephos.ObjectStorage.csproj" />
   </ItemGroup>
 
   <ItemGroup>

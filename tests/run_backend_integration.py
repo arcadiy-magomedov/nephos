@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run every .NET test against fresh library, storage and faces databases.
+"""Run every .NET test against fresh Catalog/Faces databases and a real S3 provider.
 
 From the repository root: python3.12 tests/run_backend_integration.py
 Requires Docker and the .NET 10 SDK. No development credentials are read.
@@ -7,14 +7,18 @@ The deliberately paused real-inference qualification remains opted out.
 """
 
 import argparse
+import http.client
 import os
 import secrets
 import shutil
 import subprocess
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
-DOMAINS = ("library", "storage", "faces")
+DOMAINS = ("library", "faces")
+S3_IMAGE = "chrislusf/seaweedfs:4.58@sha256:f26673b1a6c7545d8b68f70513ebe07b71d2c5d1173357039e5b679bcb5ea168"
 
 
 def run(*args, **kwargs):
@@ -36,6 +40,7 @@ def main():
     work = Path("artifacts", name)
     work.mkdir(parents=True, exist_ok=False)
     started = False
+    objects_started = False
     try:
         run(
             "docker",
@@ -47,7 +52,7 @@ def main():
             "127.0.0.1::5432",
             "--env",
             "POSTGRES_PASSWORD=" + password,
-            "postgres:18-alpine",
+            "postgres:18-alpine@sha256:898c60cb390d1085bc97bdd6a1ae968757421df394b071848b52b1c09c89d6a5",
             stdout=subprocess.DEVNULL,
         )
         started = True
@@ -96,18 +101,59 @@ def main():
                 )
 
         env["LIBRARY_TEST_CONNECTION"] = connections["library"]
-        env["STORAGE_CLEANUP_TEST_ADMIN_CONNECTION"] = connections["storage"]
-        env["STORAGE_CLEANUP_TEST_CONNECTION"] = connections["storage"].replace(
-            "Username=postgres", "Username=storage_app"
+        objects = name + "-objects"
+        run(
+            "docker",
+            "run",
+            "--detach",
+            "--name",
+            objects,
+            "--publish",
+            "127.0.0.1::8333",
+            "--memory",
+            "512m",
+            "--env",
+            "AWS_ACCESS_KEY_ID=test-only-s3-key",
+            "--env",
+            "AWS_SECRET_ACCESS_KEY=test-only-s3-secret-not-for-production",
+            "--env",
+            "S3_BUCKET=nephos-tests",
+            S3_IMAGE,
+            "mini",
+            "-dir=/data",
+            "-admin.ui=false",
+            "-webdav=false",
+            "-s3.port.iceberg=0",
+            "-s3.port.lance=0",
+            stdout=subprocess.DEVNULL,
         )
+        objects_started = True
+        endpoint = "http://" + subprocess.check_output(["docker", "port", objects, "8333/tcp"], text=True).strip()
+        for _attempt in range(90):
+            try:
+                with urllib.request.urlopen(endpoint, timeout=2):
+                    raise RuntimeError("The S3 fixture must require authentication.")
+            except urllib.error.HTTPError as error:
+                if error.code == 403:
+                    break
+            except (OSError, http.client.HTTPException):
+                pass
+            time.sleep(1)
+        else:
+            raise RuntimeError("Audit object store did not become ready.")
+        env["S3_TEST_ENDPOINT"] = endpoint
         env["FACES_TEST_CONNECTION"] = connections["faces"].replace("Username=postgres", "Username=faces_app")
         env["FACES_PROJECT_ROOT"] = str(Path.cwd())
         env.pop("FACES_REAL_INFERENCE", None)
         run("dotnet", "test", "--no-build", "--nologo", "-v:minimal", env=env)
     finally:
         try:
-            if started:
-                run("docker", "rm", "--force", "--volumes", name, stdout=subprocess.DEVNULL)
+            try:
+                if objects_started:
+                    run("docker", "rm", "--force", "--volumes", name + "-objects", stdout=subprocess.DEVNULL)
+            finally:
+                if started:
+                    run("docker", "rm", "--force", "--volumes", name, stdout=subprocess.DEVNULL)
         finally:
             shutil.rmtree(work)
 

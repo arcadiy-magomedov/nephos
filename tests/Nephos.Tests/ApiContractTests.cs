@@ -5,6 +5,7 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.TestHost;
 using Nephos.ServiceDefaults;
+using Nephos.Library.Api.Uploads;
 
 namespace Nephos.Tests;
 
@@ -52,7 +53,7 @@ public sealed class ApiContractTests
         Assert.Equal(ApiFactory.Issuer, config.GetProperty("issuer").GetString());
         Assert.Equal("nephos-ios", config.GetProperty("clientId").GetString());
         Assert.Equal(MediaProtocol.MaxUploadBytes, config.GetProperty("maxUploadBytes").GetInt64());
-        Assert.Equal(MediaProtocol.ChunkSize, config.GetProperty("chunkSize").GetInt32());
+        Assert.Equal(UploadSizing.MinimumPartBytes, config.GetProperty("chunkSize").GetInt32());
         Assert.Equal(HttpStatusCode.NotFound, (await client.GetAsync("/config")).StatusCode);
         Assert.Equal(HttpStatusCode.NotFound, (await client.GetAsync("/v2/config")).StatusCode);
     }

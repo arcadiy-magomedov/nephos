@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Cold-restore a real pending media publication without exposing restored services."""
+"""Restore S3 originals, Catalog metadata and a pending upload without exposing restored services."""
 
 import importlib.util
 import runpy
@@ -55,15 +55,17 @@ try:
                     "-U",
                     "postgres",
                     "-d",
-                    "storage",
+                    "library",
                     "-Atc",
-                    "SELECT sent_at IS NOT NULL FROM outbox WHERE id='" + identifier + "'",
+                    "SELECT state='verifying' AND multipart_id IS NOT NULL FROM catalog_uploads WHERE id='"
+                    + identifier
+                    + "'",
                 )
                 return value == "t"
 
-            smoke.wait("verified publication durably queued before snapshot", queued)
+            smoke.wait("verification durably queued before snapshot", queued)
             backup.create(destination)
-            backup.verify_restore(destination, expected_queued=1, expected_sets=1, expected_snapshots=1)
+            backup.verify_restore(destination, expected_pending=1, expected_sets=1, expected_snapshots=1)
         finally:
             media.compose("start", "library-worker")
         smoke.wait(
@@ -77,6 +79,13 @@ try:
             smoke.API + f"/v1/libraries/{library}/snapshots/{snapshot['id']}/assets", token=token
         )
         assert [asset["id"] for asset in restored_page["items"]] == [resources[0]["assetId"]]
+        online_destination = destination.with_name(destination.name + "-online")
+        try:
+            backup.create(online_destination, online=True)
+            backup.verify_restore(online_destination, expected_sets=1, expected_snapshots=1)
+        finally:
+            if online_destination.exists():
+                shutil.rmtree(online_destination)
         print(
             "PASS: cold snapshot restores originals, complete manifests, frozen gallery views "
             "and pending publication; source resumes normally"

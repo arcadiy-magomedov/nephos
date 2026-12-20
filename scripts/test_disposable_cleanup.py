@@ -15,7 +15,7 @@ class DisposableCleanupTests(unittest.TestCase):
                 raise subprocess.CalledProcessError(code, command)
             return subprocess.CompletedProcess(command, code)
 
-        for filename in ("cleanup-tests.py", "faces-fixture-tests.py", "admin-tests.py"):
+        for filename in ("faces-fixture-tests.py", "admin-tests.py"):
             with (
                 self.subTest(fixture=filename),
                 patch("subprocess.run", side_effect=run),

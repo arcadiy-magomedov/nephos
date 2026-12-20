@@ -43,7 +43,7 @@ public sealed class ClientTests
         var source = PersistenceTests.Source("owner") with { Size = bytes.Length, Sha256 = Convert.ToHexStringLower(SHA256.HashData(bytes)) };
         var client = new AnalysisSourceClient(new Factory(request =>
         {
-            Assert.Equal($"/internal/v1/assets/{source.Id}/original", request.RequestUri!.AbsolutePath);
+            Assert.Equal($"/internal/v1/analysis/owners/{source.Subject}/assets/{source.Id}/original", request.RequestUri!.AbsolutePath);
             return new(HttpStatusCode.OK) { Content = new ByteArrayContent(bytes) };
         }), Config);
         Assert.Equal(bytes, await client.OriginalAsync(source, default));

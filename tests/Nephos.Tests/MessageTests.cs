@@ -1,5 +1,5 @@
 using System.Text.Json;
-using Nephos.ServiceDefaults;
+using Nephos.Library.Api.Assets;
 
 namespace Nephos.Tests;
 

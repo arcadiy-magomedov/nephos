@@ -13,25 +13,36 @@ x-app-environment: &app-environment
   OTEL_METRIC_EXPORT_INTERVAL: "5000"
   Telemetry__TraceSampleRatio: "1"
   DOTNET_EnableDiagnostics: "0"
-  Services__Library: http://library-api:8080
-  Services__Storage: http://storage-api:8080
   Services__Key: ${SERVICE_KEY:?Run scripts/upgrade-dev-env.py for an existing environment}
+  Services__Derivatives: http://image-derivatives:8091
+  ObjectStorage__Endpoint: http://objects:8333
+  ObjectStorage__Region: us-east-1
+  ObjectStorage__Bucket: nephos
+  ObjectStorage__AccessKey: ${S3_ACCESS_KEY:?Run scripts/upgrade-dev-env.py}
+  ObjectStorage__SecretKey: ${S3_SECRET_KEY:?Run scripts/upgrade-dev-env.py}
+  Upload__PartBytes: ${UPLOAD_PART_BYTES:-5242880}
+  Media__WorkRoot: /work/cache
   Platform__ServerId: ${SERVER_ID:?Required}
-  Broker__Host: rabbitmq
 
 services:
+  backup-tools:
+    profiles: ["tools"]
+    image: rclone/rclone:1.76.1@sha256:62dae32d3bf7a5d665b6bdb184ae8a154f94a4ef3481de0172d9f25768166134
+    command: ["version"]
+    networks: [object-private]
+    read_only: true
+    tmpfs: ["/tmp"]
+
   cleanup:
     build: {context: ., args: {PROJECT: Nephos.Cleanup}}
     command: ["Nephos.Cleanup.dll"]
     environment:
       Services__Library: http://library-api:8080
-      Services__Storage: http://storage-api:8080
       Services__Key: ${SERVICE_KEY:?Required}
       Cleanup__IntervalHours: "24"
       Cleanup__CompactHistory: "true"
     depends_on:
       library-api: {condition: service_started}
-      storage-api: {condition: service_started}
     restart: unless-stopped
     read_only: true
     mem_limit: 128m
@@ -44,8 +55,6 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Run python3 scripts/dev-env.py}
       LIBRARY_OWNER_PASSWORD: ${LIBRARY_OWNER_PASSWORD:?Required}
       LIBRARY_APP_PASSWORD: ${LIBRARY_APP_PASSWORD:?Required}
-      STORAGE_OWNER_PASSWORD: ${STORAGE_OWNER_PASSWORD:?Required}
-      STORAGE_APP_PASSWORD: ${STORAGE_APP_PASSWORD:?Required}
       KEYCLOAK_DB_PASSWORD: ${KEYCLOAK_DB_PASSWORD:?Required}
     volumes:
       - postgres:/var/lib/postgresql
@@ -65,19 +74,11 @@ services:
     depends_on:
       postgres: {condition: service_healthy}
 
-  migrate-storage:
-    build: {context: ., args: {PROJECT: Nephos.Migrations}}
-    command: ["Nephos.Migrations.dll", "storage"]
-    environment:
-      MIGRATION_CONNECTION: Host=postgres;Database=storage;Username=storage_owner;Password=${STORAGE_OWNER_PASSWORD:?Required}
-    depends_on:
-      postgres: {condition: service_healthy}
-
-  volume-init:
+  work-init:
     image: alpine:3.23
     user: "0"
-    command: ["sh", "-c", "mkdir -p /data/media && chown 1654:1654 /data/media"]
-    volumes: ["media:/data"]
+    command: ["sh", "-c", "mkdir -p /work/cache && chown 1654:1654 /work/cache && chmod 700 /work/cache && chown 1000:1000 /data"]
+    volumes: ["media-work:/work", "objects:/data"]
 
   keycloak:
     image: nephos-keycloak:26.8.1
@@ -105,21 +106,34 @@ services:
       postgres: {condition: service_healthy}
     mem_limit: 768m
 
-  rabbitmq:
-    image: rabbitmq:4-management-alpine@sha256:0452ee3fd3b9a74160b251e693338616b464f22df4d4ba43304c101bebdca292
-    hostname: nephos-rabbitmq
+  objects:
+    image: chrislusf/seaweedfs:4.58@sha256:f26673b1a6c7545d8b68f70513ebe07b71d2c5d1173357039e5b679bcb5ea168
+    user: "1000:1000"
+    command:
+      - mini
+      - -dir=/data
+      - -admin.ui=false
+      - -webdav=false
+      - -s3.port.iceberg=0
+      - -s3.port.lance=0
+      - -metricsPort=9327
     environment:
-      RABBITMQ_NODENAME: rabbit@nephos-rabbitmq
-      RABBITMQ_DEFAULT_USER: nephos
-      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:?Required}
-    volumes:
-      - rabbitmq:/var/lib/rabbitmq
-      - ./deploy/rabbitmq/enabled_plugins:/etc/rabbitmq/enabled_plugins:ro
+      AWS_ACCESS_KEY_ID: ${S3_ACCESS_KEY:?Run scripts/upgrade-dev-env.py}
+      AWS_SECRET_ACCESS_KEY: ${S3_SECRET_KEY:?Run scripts/upgrade-dev-env.py}
+      S3_BUCKET: nephos
+    volumes: ["objects:/data"]
+    depends_on:
+      work-init: {condition: service_completed_successfully}
+    networks: [object-private]
+    read_only: true
+    tmpfs: ["/tmp"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
     healthcheck:
-      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
-      interval: 10s
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:9333/cluster/status"]
+      interval: 5s
       timeout: 5s
-      retries: 15
+      retries: 30
     mem_limit: 512m
 
   mailpit:
@@ -129,22 +143,6 @@ services:
       MP_MAX_MESSAGES: "100"
     mem_limit: 64m
 
-  broker-init:
-    image: python:3.12-slim
-    command: ["python", "/app/broker-init.py"]
-    environment:
-      RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD}
-      BROKER_PUBLISHER_PASSWORD: ${BROKER_PUBLISHER_PASSWORD:?Run scripts/upgrade-dev-env.py}
-      BROKER_PROJECTOR_PASSWORD: ${BROKER_PROJECTOR_PASSWORD:?Run scripts/upgrade-dev-env.py}
-    volumes: ["./scripts/broker-init.py:/app/broker-init.py:ro"]
-    depends_on:
-      rabbitmq: {condition: service_healthy}
-    user: "65534:65534"
-    read_only: true
-    mem_limit: 64m
-    cap_drop: [ALL]
-    security_opt: ["no-new-privileges:true"]
-
   library-api:
     build: {context: ., args: {PROJECT: Nephos.Library.Api}}
     command: ["Nephos.Library.Api.dll"]
@@ -153,6 +151,10 @@ services:
       ConnectionStrings__Library: Host=postgres;Database=library;Username=library_app;Password=${LIBRARY_APP_PASSWORD:?Required}
     depends_on:
       migrate-library: {condition: service_completed_successfully}
+      objects: {condition: service_healthy}
+      work-init: {condition: service_completed_successfully}
+    networks: [default, object-private, image-private]
+    volumes: ["media-work:/work"]
     read_only: true
     tmpfs: ["/tmp"]
     mem_limit: 256m
@@ -166,14 +168,16 @@ services:
       <<: *app-environment
       ConnectionStrings__Library: Host=postgres;Database=library;Username=library_app;Password=${LIBRARY_APP_PASSWORD}
       Worker__Enabled: "true"
-      Broker__Username: library-projector
-      Broker__Password: ${BROKER_PROJECTOR_PASSWORD}
     depends_on:
       migrate-library: {condition: service_completed_successfully}
-      broker-init: {condition: service_completed_successfully}
+      objects: {condition: service_healthy}
+      work-init: {condition: service_completed_successfully}
+    networks: [default, object-private, image-private]
+    volumes: ["media-work:/work"]
     read_only: true
     tmpfs: ["/tmp"]
-    mem_limit: 256m
+    mem_limit: 512m
+    cpus: 1.0
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
 
@@ -190,6 +194,8 @@ services:
       Administration__IdentityKey: ${IDENTITY_ADMIN_SERVICE_KEY:?Run scripts/upgrade-dev-env.py}
     depends_on:
       migrate-library: {condition: service_completed_successfully}
+      objects: {condition: service_healthy}
+    networks: [default, object-private]
     read_only: true
     tmpfs: ["/tmp"]
     mem_limit: 256m
@@ -259,51 +265,6 @@ services:
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
 
-  storage-api:
-    build: {context: ., args: {PROJECT: Nephos.Storage.Api}}
-    command: ["Nephos.Storage.Api.dll"]
-    environment:
-      <<: *app-environment
-      ConnectionStrings__Storage: Host=postgres;Database=storage;Username=storage_app;Password=${STORAGE_APP_PASSWORD:?Required}
-      Storage__Root: /data/media
-      Administration__Key: ${ADMIN_SERVICE_KEY:?Run scripts/upgrade-dev-env.py}
-      Services__Derivatives: http://image-derivatives:8091
-    networks: [default, image-private]
-    volumes: ["media:/data"]
-    depends_on:
-      migrate-storage: {condition: service_completed_successfully}
-      volume-init: {condition: service_completed_successfully}
-    read_only: true
-    tmpfs: ["/tmp"]
-    mem_limit: 256m
-    cap_drop: [ALL]
-    security_opt: ["no-new-privileges:true"]
-
-  storage-worker:
-    build: {context: ., args: {PROJECT: Nephos.Storage.Api}}
-    command: ["Nephos.Storage.Api.dll"]
-    environment:
-      <<: *app-environment
-      ConnectionStrings__Storage: Host=postgres;Database=storage;Username=storage_app;Password=${STORAGE_APP_PASSWORD}
-      Storage__Root: /data/media
-      Services__Derivatives: http://image-derivatives:8091
-      Worker__Enabled: "true"
-      Broker__Username: storage-publisher
-      Broker__Password: ${BROKER_PUBLISHER_PASSWORD}
-    volumes: ["media:/data"]
-    depends_on:
-      migrate-storage: {condition: service_completed_successfully}
-      volume-init: {condition: service_completed_successfully}
-      broker-init: {condition: service_completed_successfully}
-      image-derivatives: {condition: service_healthy}
-    networks: [default, image-private]
-    read_only: true
-    tmpfs: ["/tmp"]
-    mem_limit: 512m
-    cpus: 1.0
-    cap_drop: [ALL]
-    security_opt: ["no-new-privileges:true"]
-
   image-derivatives:
     build: {context: ., dockerfile: face-inference/Dockerfile, target: image-tools}
     environment:
@@ -325,7 +286,7 @@ services:
     image: nginx:1.28-alpine
     ports: ["127.0.0.1:18080:8080"]
     volumes: ["./deploy/nginx.conf:/etc/nginx/conf.d/default.conf:ro"]
-    depends_on: [library-api, storage-api]
+    depends_on: [library-api]
     mem_limit: 64m
 
   otel-collector:
@@ -346,6 +307,7 @@ services:
       - ./deploy/prometheus.yaml:/etc/prometheus/prometheus.yaml:ro
       - ./deploy/alerts.yaml:/etc/prometheus/alerts.yaml:ro
       - prometheus:/prometheus
+    networks: [default, object-private]
     mem_limit: 384m
 
   loki:
@@ -388,11 +350,13 @@ networks:
     internal: true
   image-private:
     internal: true
+  object-private:
+    internal: true
 
 volumes:
   postgres:
-  rabbitmq:
-  media:
+  objects:
+  media-work:
   prometheus:
   loki:
   tempo:

@@ -23,7 +23,8 @@ Media, library and upload routes require a valid Keycloak token with audience
 does not grant access. APIs check live session state; authentication dependency
 failures are retryable errors, not proof of revocation.
 
-Originals are content-addressed, but access belongs to logical library/upload
+Verified content hashes identify deduplicated originals; S3 object keys are opaque.
+Access belongs to logical library/upload
 references. Same-owner/library duplicates may short-circuit. Knowledge of
 another user's file hash does not grant access or bypass uploading bytes.
 Sharing is read-only, owner-controlled and limited to known users; recipients can
@@ -35,11 +36,11 @@ identify shared provenance. Private face labels are not shared with media.
 |---|---|
 | `GET /v1/config` | Public server identity and versioned client configuration |
 | `GET /v1/libraries` | Membership-scoped library pages |
-| `POST /v1/uploads` | Upload intent: ID, library, filename, MIME type, size, optional hash/capture time/resource-set ID |
-| `GET /v1/uploads/{id}` | State, received parts, chunk size, error and committed asset ID |
-| `PUT /v1/uploads/{id}/parts/{index}` | Exact immutable chunk bytes; identical retries are idempotent |
-| `POST /v1/uploads/{id}/complete` | Seal a complete part set; asynchronous verification |
-| `POST /v1/uploads/{id}/retry` | Retry an authorized failed upload |
+| `POST /v1/uploads` | Intent: ID, library, filename, MIME type, size, SHA-256; optional capture time, resource-set ID and client `maxChunkSize` |
+| `GET /v1/uploads/{id}` | State, received parts, immutable session chunk size, error and committed asset ID |
+| `PUT /v1/uploads/{id}/parts/{index}` | Exact negotiated chunk bytes; zero-based index, immutable identical retries |
+| `POST /v1/uploads/{id}/complete` | Seal a complete part set; asynchronous S3 completion and verification |
+| `POST /v1/uploads/{id}/retry` | Restart a failed/cancelled attempt without changing its negotiated chunk size |
 | `DELETE /v1/uploads/{id}` | Cancel before sealing; never delete a committed original |
 | `PUT /v1/libraries/{id}/resource-sets/{setId}` | Immutable complete compound-resource manifest |
 | `GET /v1/resource-sets/{id}` | Authorized complete resource manifest |
@@ -67,15 +68,25 @@ in [face analysis](face-analysis.md); administrative routes in
 
 ## Upload and publication
 
-The media API uses immutable 4 MiB chunks, sent in any order. Limits are 8 GiB
-per file, 16 pending uploads per user and 64 GiB pending reservations globally.
-Idle uploads expire after 24 hours. The server verifies exact length and SHA-256
-before publishing a durable reference and transactional outbox event.
+Catalog selects and persists `chunkSize` when creating a session, using
+`Upload__PartBytes` (default **5 MiB**) and the client's optional `maxChunkSize`.
+The supported server range is 5-64 MiB, with at most 10,000 parts. The final part
+may be smaller. Clients persist the returned value before scheduling work; a
+configuration change or retry never changes an existing session's offsets.
+Limits remain 8 GiB per file, 16 pending uploads per user and 64 GiB pending
+reservations globally. Idle uploads expire after 24 hours.
 
-Workers publish through RabbitMQ with confirms and manual acknowledgements.
-Library projection is idempotent. A chunk receipt or HTTP 202 is not backup
-completion: `ready` requires both verified storage and committed projection.
+Clients send chunks through the authenticated Catalog API. Its small object
+adapter uses native S3 multipart operations; no server filesystem chunk engine,
+custom Storage API, or RabbitMQ publication path remains. Part receipts and
+checksums survive restart. Retry the same intent after an interrupted creation.
+The worker completes S3 multipart, verifies exact length and whole-file SHA-256,
+rechecks membership, and commits the asset, blob reference, upload state, and
+gallery journal together in the Catalog database. A chunk receipt or HTTP 202
+is not backup completion: only `ready` establishes publication.
 An authorized duplicate can return a previous upload ID; use the returned ID.
+Unknown/cross-owner hashes cannot skip transferring and verifying bytes.
+Previews and face processing run independently after original publication.
 
 Compound manifests contain 1-16 distinct owned, committed resources and preserve
 original roles, hashes, sizes, filenames and uniform type identifiers.
@@ -95,7 +106,7 @@ HTTP 410 requires a fresh snapshot; unavailable membership returns 404.
 History compaction retains versions and tombstones needed by active snapshots.
 
 Originals are never transcoded. The private renderer generates fixed JPEG
-variants, sharded by content hash; unsupported previews do not discard originals.
+variants stored as separate S3 objects; unsupported previews do not discard originals.
 Video/GIF previews use bounded FFmpeg decoding. Preview responses use
 `Cache-Control: private, no-cache` and ETag revalidation so access revocation is
 checked even for cached content.

@@ -17,7 +17,11 @@ from http.cookiejar import CookieJar, DefaultCookiePolicy
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-ENV = dict(line.split("=", 1) for line in (ROOT / ".env").read_text().splitlines() if line and not line.startswith("#"))
+ENV = dict(
+    line.split("=", 1)
+    for line in Path(os.environ.get("NEPHOS_ENV_FILE", ROOT / ".env")).read_text().splitlines()
+    if line and not line.startswith("#")
+)
 API = os.environ.get("NEPHOS_TEST_API_URL", "http://localhost:18080")
 IDENTITY = os.environ.get("NEPHOS_TEST_IDENTITY_URL", "http://localhost:18081")
 GRAFANA = os.environ.get("NEPHOS_TEST_GRAFANA_URL", "http://localhost:13000")
@@ -178,7 +182,7 @@ def sql(statement, **variables):
 
 def check_database_privileges():
     for database, statement in [
-        ("storage", "SELECT 1"),
+        ("keycloak", "SELECT 1"),
         ("library", "CREATE TABLE forbidden(id int)"),
         ("library", "UPDATE principals SET enabled=false WHERE false"),
     ]:

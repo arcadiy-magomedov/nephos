@@ -32,15 +32,4 @@ internal static partial class LibraryLog
     [LoggerMessage(Level = LogLevel.Warning, Message = "Administration reconciliation unavailable ({ErrorType})")]
     internal static partial void AdministrationFailed(ILogger logger, string errorType);
 
-    [LoggerMessage(Level = LogLevel.Error, Message = "Asset publication rejected because its destination membership no longer exists")]
-    internal static partial void AssetMembershipMissing(ILogger logger);
-
-    [LoggerMessage(Level = LogLevel.Error, Message = "Malformed asset publication moved to the dead-letter queue")]
-    internal static partial void AssetPublicationMalformed(ILogger logger);
-
-    [LoggerMessage(Level = LogLevel.Error, Message = "Projection worker consumer closed; reconnecting")]
-    internal static partial void ProjectionConsumerClosed(ILogger logger);
-
-    [LoggerMessage(Level = LogLevel.Error, Message = "Projection worker will reconnect after {ErrorType}")]
-    internal static partial void ProjectionFailed(ILogger logger, string errorType);
 }

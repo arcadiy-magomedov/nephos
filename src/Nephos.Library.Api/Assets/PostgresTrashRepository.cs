@@ -138,7 +138,7 @@ public sealed class PostgresTrashRepository(NpgsqlDataSource source) : ITrashRep
     public async Task<bool> CompleteAsync(Guid assetId, Guid leaseId, CancellationToken token)
     {
         await using var query = source.CreateCommand("""
-            UPDATE assets SET purged_at=coalesce(purged_at,now()),purge_lease_until=NULL
+            UPDATE assets SET purged_at=coalesce(purged_at,now()),purge_lease_until=NULL,blob_id=NULL
             WHERE id=$1 AND purge_lease_id=$2 AND purge_started_at IS NOT NULL
                 AND (purged_at IS NOT NULL OR purge_lease_until>now())
             """);
