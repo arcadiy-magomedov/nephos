@@ -1,135 +1,187 @@
+"""Exercise the Native AOT renderer on a disposable loopback-only port."""
+
 import base64
 import hashlib
+import http.client
 import io
 import json
 import os
-import runpy
+import secrets
+import struct
 import subprocess
-import sys
 import unittest
+import urllib.error
+import urllib.request
 from pathlib import Path
-from unittest.mock import Mock, patch
 
-import numpy as np
-from decoder import ANALYSIS_MAX_SIDE, ImageRejected, decode_working_rgb
-from derivatives import SIZES, render
-from infer import analyze
 from PIL import Image, ImageCms
-from worker_pool import WorkerResult
 
 ROOT = Path(__file__).resolve().parent
-LARGE = ROOT / "fixtures/heic/obama-2009-48mp.heic"
+SIZES = (512, 1280, 2560)
+BINARY = "application/vnd.nephos.previews.v1+octet-stream"
 
 
+def encode(image, kind="PNG", **options):
+    output = io.BytesIO()
+    image.save(output, format=kind, **options)
+    return output.getvalue()
+
+
+@unittest.skipUnless(os.environ.get("NEPHOS_RENDERER_IMAGE"), "Set NEPHOS_RENDERER_IMAGE to the built renderer")
 class DerivativeTests(unittest.TestCase):
-    def test_display_profiles_are_converted_and_corrupt_profiles_rejected(self):
-        profile = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
-        for icc, valid in ((profile, True), (b"not a color profile", False)):
-            output = io.BytesIO()
-            Image.new("RGB", (40, 40), (200, 120, 40)).save(output, format="PNG", icc_profile=icc)
-            if valid:
-                response = render(output.getvalue())
-                with Image.open(io.BytesIO(base64.b64decode(response["variants"]["512"]))) as preview:
-                    for actual, expected in zip(preview.getpixel((20, 20)), (200, 120, 40), strict=True):
-                        self.assertAlmostEqual(actual, expected, delta=3)
-            else:
-                with self.assertRaisesRegex(ImageRejected, "^unsupported_color_profile$"):
-                    render(output.getvalue())
-
-    def test_renderer_rejects_unauthorized_and_unbounded_input_before_child(self):
-        with patch.dict(os.environ, {"DERIVATIVE_KEY": "k" * 32}), patch("http.server.ThreadingHTTPServer"):
-            server = runpy.run_path(str(ROOT / "derivative_server.py"))
-        for headers, expected in (
-            ({"Content-Length": "4"}, 403),
-            ({"X-Nephos-Service-Key": "k" * 32, "Content-Length": "999999999"}, 413),
-            ({"X-Nephos-Service-Key": "k" * 32, "Content-Length": "4", "Transfer-Encoding": "chunked"}, 413),
-        ):
-            handler = object.__new__(server["Handler"])
-            handler.connection = Mock()
-            handler.path = "/render"
-            handler.headers = headers
-            handler.reply = Mock()
-            with patch.object(server["pool"], "execute") as child:
-                handler.do_POST()
-                child.assert_not_called()
-            handler.reply.assert_called_once_with(expected, b"{}")
-
-        handler = object.__new__(server["Handler"])
-        handler.connection = Mock()
-        handler.path = "/v1/render"
-        handler.headers = {"X-Nephos-Service-Key": "k" * 32, "Content-Length": "4"}
-        handler.rfile = io.BytesIO(b"body")
-        handler.reply = Mock()
-        payload = b'{"sourceSha256":"abc","width":1,"height":1,"variants":{}}'
-        with patch.object(server["pool"], "execute", return_value=WorkerResult(True, payload)) as child:
-            handler.do_POST()
-            self.assertEqual(b"body", child.call_args.args[0])
-        handler.reply.assert_called_once_with(200, payload)
-
-    def test_single_shot_cli_mode_remains_compatible(self):
-        encoded = io.BytesIO()
-        Image.new("RGB", (64, 48), "blue").save(encoded, format="PNG")
-        ok = subprocess.run(
-            [sys.executable, str(ROOT / "derivatives.py")],
-            input=encoded.getvalue(),
-            capture_output=True,
-            timeout=30,
-            check=True,
+    @classmethod
+    def setUpClass(cls):
+        cls.key = secrets.token_hex(32)
+        container = subprocess.check_output(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "-d",
+                "--read-only",
+                "--cap-drop=ALL",
+                "--security-opt=no-new-privileges:true",
+                "--memory=1536m",
+                "--cpus=1",
+                "--pids-limit=32",
+                "-e",
+                "DERIVATIVE_KEY",
+                "-p",
+                "127.0.0.1::8091",
+                os.environ["NEPHOS_RENDERER_IMAGE"],
+            ],
+            env={**os.environ, "DERIVATIVE_KEY": cls.key},
+            text=True,
+        ).strip()
+        cls.addClassCleanup(subprocess.run, ["docker", "stop", "-t", "3", container], check=True)
+        address = subprocess.check_output(["docker", "port", container, "8091/tcp"], text=True).strip()
+        cls.url = "http://" + address
+        subprocess.run(
+            ["curl", "-fsS", "--retry", "5", "--retry-all-errors", "--max-time", "3", cls.url + "/health"], check=True
         )
-        parsed = json.loads(ok.stdout)
-        self.assertEqual((64, 48), (parsed["width"], parsed["height"]))
-        self.assertEqual(set(map(str, SIZES)), set(parsed["variants"]))
-        bad = subprocess.run(
-            [sys.executable, str(ROOT / "derivatives.py")],
-            input=b"not an image",
-            capture_output=True,
-            timeout=30,
-            check=False,
-        )
-        self.assertNotEqual(0, bad.returncode)
-        self.assertEqual({"error": "corrupt_image"}, json.loads(bad.stdout))
 
-    def test_sizes_no_upscale_and_metadata_removed(self):
-        encoded = io.BytesIO()
-        image = Image.new("RGB", (800, 600), "red")
+    def post(self, data, *, path="/v1/render", key=None, accept=BINARY, expected=200):
+        request = urllib.request.Request(
+            self.url + path,
+            data=data,
+            headers={"X-Nephos-Service-Key": self.key if key is None else key, "Accept": accept},
+        )
+        try:
+            response = urllib.request.urlopen(request, timeout=55)
+        except urllib.error.HTTPError as error:
+            response = error
+        with response:
+            self.assertEqual(expected, response.status)
+            if expected != 200:
+                return None
+            self.assertEqual(accept, response.headers.get_content_type())
+            return response.read()
+
+    def render(self, data):
+        body = self.post(data)
+        digest, width, height, *lengths = struct.unpack_from(">32s5I", body)
+        self.assertEqual(hashlib.sha256(data).digest(), digest)
+        self.assertEqual(len(body), 52 + sum(lengths))
+        offset = 52
+        variants = {}
+        for side, length in zip(SIZES, lengths, strict=True):
+            variants[side] = body[offset : offset + length]
+            offset += length
+            with Image.open(io.BytesIO(variants[side])) as image:
+                image.load()
+                self.assertEqual(image.format, "JPEG")
+                self.assertEqual(max(image.size), min(side, max(width, height)))
+                self.assertFalse(image.getexif())
+                self.assertNotIn("icc_profile", image.info)
+        return (width, height), variants
+
+    def test_legacy_and_binary_contracts(self):
         exif = Image.Exif()
-        exif[270] = "private metadata must not reach previews"
-        image.save(encoded, format="JPEG", exif=exif)
-        data = encoded.getvalue()
-        result = render(data)
-        self.assertEqual(hashlib.sha256(data).hexdigest(), result["sourceSha256"])
-        self.assertEqual(set(map(str, SIZES)), set(result["variants"]))
-        for size in SIZES:
-            with Image.open(io.BytesIO(base64.b64decode(result["variants"][str(size)]))) as preview:
-                self.assertEqual("JPEG", preview.format)
-                self.assertLessEqual(max(preview.size), min(size, 800))
-                self.assertNotIn(270, preview.getexif())
+        exif[270] = "private description"
+        exif[274] = 6
+        data = encode(Image.new("RGB", (800, 600), "red"), "JPEG", exif=exif)
+        dimensions, variants = self.render(data)
+        self.assertEqual(dimensions, (600, 800))
+        for path in ("/v1/render", "/render"):
+            self.post(data, path=path, key="wrong", expected=403)
+            result = json.loads(self.post(data, path=path, accept="application/json"))
+            self.assertEqual(result["sourceSha256"], hashlib.sha256(data).hexdigest())
+            self.assertEqual(dimensions, (result["width"], result["height"]))
+            self.assertEqual(variants, {int(k): base64.b64decode(v) for k, v in result["variants"].items()})
+        self.post(data, path="/v2/render", expected=403)
+        self.post(b"not an image", expected=422)
+        self.post(b"", expected=413)
 
-    @unittest.skipUnless(LARGE.exists(), "Generate 48MP HEIC fixture first")
-    def test_large_original_uses_bounded_working_image_and_normalized_original_coordinates(self):
-        data = LARGE.read_bytes()
-        working, original = decode_working_rgb(data)
-        self.assertEqual((6048, 8064), original)
-        self.assertLessEqual(max(working.size), ANALYSIS_MAX_SIDE)
-        working.close()
-        result = analyze(data)
-        baseline = analyze((ROOT / "fixtures/photos/obama-2009.jpg").read_bytes())
-        self.assertEqual(original, (result["width"], result["height"]))
-        self.assertEqual(1, len(result["faces"]))
-        face = result["faces"][0]
-        self.assertGreater(float(np.dot(face["embedding"], baseline["faces"][0]["embedding"])), 0.95)
-        for field in ("x", "y", "width", "height"):
-            self.assertAlmostEqual(face[field], baseline["faces"][0][field], delta=0.03)
-        self.assertTrue(0 <= face["x"] * original[0] < original[0])
-        self.assertTrue(0 <= face["y"] * original[1] < original[1])
-        self.assertEqual(hashlib.sha256(data).hexdigest(), result["sourceSha256"])
-        self.assertEqual(data, LARGE.read_bytes())
-        previews = render(data)
-        self.assertEqual(original, (previews["width"], previews["height"]))
-        for size in SIZES:
-            with Image.open(io.BytesIO(base64.b64decode(previews["variants"][str(size)]))) as image:
-                self.assertEqual(size, max(image.size))
-                self.assertLess(len(base64.b64decode(previews["variants"][str(size)])), len(data))
+    def test_oversized_inputs_rejected_before_processing(self):
+        connection = http.client.HTTPConnection(self.url.removeprefix("http://"), timeout=5)
+        try:
+            connection.request(
+                "POST",
+                "/v1/render",
+                headers={"X-Nephos-Service-Key": self.key, "Content-Length": str(20 * 1024 * 1024 + 1)},
+            )
+            self.assertEqual(connection.getresponse().status, 413)
+        finally:
+            connection.close()
+        self.post(encode(Image.new("1", (8001, 8000))), expected=422)
+
+    def test_all_exif_orientations_preserve_corner_colors(self):
+        image = Image.new("RGB", (80, 120))
+        for box, color in (
+            ((0, 0, 40, 60), "red"),
+            ((40, 0, 80, 60), "green"),
+            ((0, 60, 40, 120), "blue"),
+            ((40, 60, 80, 120), "yellow"),
+        ):
+            image.paste(color, box)
+        for orientation, expected in enumerate(("red", "green", "yellow", "blue", "red", "blue", "yellow", "green"), 1):
+            with self.subTest(orientation=orientation):
+                exif = Image.Exif()
+                exif[274] = orientation
+                dimensions, variants = self.render(encode(image, "JPEG", exif=exif))
+                self.assertEqual(dimensions, (80, 120) if orientation <= 4 else (120, 80))
+                with Image.open(io.BytesIO(variants[512])) as preview:
+                    color = Image.new("RGB", (1, 1), expected).getpixel((0, 0))
+                    for a, b in zip(preview.getpixel((10, 10)), color, strict=True):
+                        self.assertAlmostEqual(a, b, delta=5)
+
+    def test_profiles_and_animation(self):
+        image = Image.new("RGB", (40, 40), (200, 120, 40))
+        profile = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+        _, variants = self.render(encode(image, icc_profile=profile))
+        with Image.open(io.BytesIO(variants[512])) as preview:
+            for actual, expected in zip(preview.getpixel((20, 20)), (200, 120, 40), strict=True):
+                self.assertAlmostEqual(actual, expected, delta=3)
+        self.post(encode(image, icc_profile=b"not a color profile"), expected=422)
+        self.render(encode(image, "WEBP"))
+        for kind in ("PNG", "WEBP"):
+            self.post(encode(image, kind, save_all=True, append_images=[Image.new("RGB", image.size)]), expected=422)
+
+    @unittest.skipUnless((ROOT / "fixtures/heic/obama-2009-48mp.heic").exists(), "Generate HEIC fixtures first")
+    def test_heic_policy_and_normalized_dimensions(self):
+        fixtures = ROOT / "fixtures/heic"
+        self.assertEqual(self.render((fixtures / "obama-2009-48mp.heic").read_bytes())[0], (6048, 8064))
+        self.post((fixtures / "obama-2009-multiple.heic").read_bytes(), expected=422)
+        single = (fixtures / "obama-2009.heic").read_bytes()
+        self.post(single[:8] + b"msf1" + single[12:], expected=422)
+        self.post(single + struct.pack(">I4s", 8, b"moov"), expected=422)
+        for suffix in ("10bit", "grid", *(f"orientation-{i}" for i in range(1, 9))):
+            with self.subTest(suffix=suffix):
+                self.assertEqual(self.render((fixtures / f"obama-2009-{suffix}.heic").read_bytes())[0], (470, 640))
+
+    @unittest.skipUnless((ROOT / "fixtures/camera/iphone-12-pro-greyhounds.heic").exists(), "Download camera sample")
+    def test_display_p3(self):
+        import pillow_heif
+
+        pillow_heif.register_heif_opener()
+        data = (ROOT / "fixtures/camera/iphone-12-pro-greyhounds.heic").read_bytes()
+        self.assertEqual(self.render(data)[0], (3024, 4032))
+        with Image.open(io.BytesIO(data)) as camera:
+            profile = camera.info["icc_profile"]
+        _, variants = self.render(encode(Image.new("RGB", (40, 40), (200, 120, 40)), icc_profile=profile))
+        with Image.open(io.BytesIO(variants[512])) as preview:
+            for actual, expected in zip(preview.getpixel((20, 20)), (213, 115, 0), strict=True):
+                self.assertAlmostEqual(actual, expected, delta=3)
 
 
 if __name__ == "__main__":

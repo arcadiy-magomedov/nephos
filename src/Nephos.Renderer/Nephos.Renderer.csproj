@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <PublishAot>true</PublishAot>
+    <RuntimeFrameworkVersion>10.0.16</RuntimeFrameworkVersion>
+    <RuntimeIdentifiers>linux-arm64;linux-x64;osx-arm64;osx-x64</RuntimeIdentifiers>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="NetVips" Version="3.2.0" />
+    <Compile Include="../Nephos.ServiceDefaults/PreviewSizes.cs" Link="PreviewSizes.cs" />
+    <Compile Include="../Nephos.ServiceDefaults/PreviewBundle.cs" Link="PreviewBundle.cs" />
+  </ItemGroup>
+</Project>

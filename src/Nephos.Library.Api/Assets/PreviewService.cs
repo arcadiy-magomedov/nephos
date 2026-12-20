@@ -1,6 +1,5 @@
 using System.Diagnostics;
 using System.Net;
-using System.Text.Json;
 using Nephos.Library.Api.Uploads;
 using Nephos.ObjectStorage;
 using Nephos.ServiceDefaults;
@@ -10,8 +9,6 @@ namespace Nephos.Library.Api.Assets;
 public sealed class PreviewService(IBlobRepository repository, IObjectStore objects, IHttpClientFactory clients,
     IConfiguration configuration, ILogger<PreviewService> logger)
 {
-    private sealed record Derivatives(string SourceSha256, int Width, int Height, Dictionary<string, byte[]> Variants);
-
     public async Task<bool> EnsureAsync(CatalogBlob blob, string mediaType, int size, CancellationToken stoppingToken)
     {
         if (await objects.HeadAsync(ObjectMediaService.PreviewKey(blob.Id, size), stoppingToken) is not null)
@@ -38,7 +35,7 @@ public sealed class PreviewService(IBlobRepository repository, IObjectStore obje
             return true;
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { throw; }
-        catch (Exception exception) when (exception is IOException or HttpRequestException or JsonException or OperationCanceledException)
+        catch (Exception exception) when (exception is IOException or HttpRequestException or OperationCanceledException)
         {
             PreviewLog.Failed(logger, exception.GetType().Name);
             throw new IOException("Preview generation unavailable; the original is preserved.", exception);
@@ -54,7 +51,9 @@ public sealed class PreviewService(IBlobRepository repository, IObjectStore obje
     {
         var root = configuration["Services:Derivatives"] ?? throw new IOException("Image rendering is not configured.");
         using var original = await objects.ReadAsync(blob.ObjectKey, null, token);
+        if (original.Length != blob.Size) throw new IOException("Image source length changed.");
         using var request = new HttpRequestMessage(HttpMethod.Post, root.TrimEnd('/') + "/v1/render");
+        request.Headers.Accept.Add(new(PreviewBundle.MediaType));
         request.Headers.Add("X-Nephos-Service-Key", configuration["Services:Key"]);
         request.Content = new StreamContent(original.Content);
         request.Content.Headers.ContentLength = original.Length;
@@ -63,27 +62,15 @@ public sealed class PreviewService(IBlobRepository repository, IObjectStore obje
         if (response.StatusCode is HttpStatusCode.UnprocessableEntity or HttpStatusCode.RequestEntityTooLarge)
             throw new IOException("Image rendering rejected the source.");
         response.EnsureSuccessStatusCode();
-        const int maximum = 12 * 1024 * 1024;
-        if (response.Content.Headers.ContentLength > maximum) throw new IOException("Derivative response exceeds budget.");
+        if (response.Content.Headers.ContentType?.MediaType != PreviewBundle.MediaType ||
+            response.Content.Headers.ContentLength is not (> 0 and <= PreviewBundle.MaximumBytes))
+            throw new IOException("Unexpected preview response type or length.");
         await using var body = await response.Content.ReadAsStreamAsync(token);
-        using var buffer = new MemoryStream();
-        var block = new byte[65536];
-        int read;
-        while ((read = await body.ReadAsync(block, token)) > 0)
-        {
-            if (buffer.Length + read > maximum) throw new IOException("Derivative response exceeds budget.");
-            buffer.Write(block, 0, read);
-        }
-        var result = JsonSerializer.Deserialize<Derivatives>(buffer.ToArray(), JsonSerializerOptions.Web);
-        if (result is null || result.SourceSha256 != blob.Sha256 || result.Width <= 0 || result.Height <= 0 ||
-            (long)result.Width * result.Height > 64_000_000 || result.Variants is null ||
-            result.Variants.Count != PreviewSizes.All.Length ||
-            PreviewSizes.All.Any(side => !result.Variants.TryGetValue(side.ToString(System.Globalization.CultureInfo.InvariantCulture), out var bytes) ||
-                bytes is not { Length: >= 4 and <= 8 * 1024 * 1024 } || bytes[0] != 0xff || bytes[1] != 0xd8))
-            throw new IOException("Invalid derivative provenance or variants.");
-        foreach (var side in PreviewSizes.All)
-            await objects.PutAsync(ObjectMediaService.PreviewKey(blob.Id, side),
-                result.Variants[side.ToString(System.Globalization.CultureInfo.InvariantCulture)], token);
+        var result = await PreviewBundle.ReadAsync(body, response.Content.Headers.ContentLength, token);
+        if (Convert.ToHexStringLower(result.Hash) != blob.Sha256)
+            throw new IOException("Invalid derivative provenance.");
+        for (var i = 0; i < PreviewSizes.All.Length; i++)
+            await objects.PutAsync(ObjectMediaService.PreviewKey(blob.Id, PreviewSizes.All[i]), result.Variants[i], token);
     }
 
     private async Task VideoAsync(CatalogBlob blob, int size, CancellationToken token)

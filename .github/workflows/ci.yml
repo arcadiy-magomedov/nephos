@@ -157,6 +157,10 @@ jobs:
       - run: docker compose config --quiet
       - run: docker compose run --rm --no-deps -v ./tests/alert-rules.test.yaml:/etc/prometheus/tests.yaml:ro --entrypoint promtool prometheus test rules /etc/prometheus/tests.yaml
       - run: docker compose up -d --build --quiet-pull
+      - name: Native AOT renderer contracts (synthetic images)
+        run: |
+          python3 -m pip install --only-binary=:all: Pillow==12.2.0
+          NEPHOS_RENDERER_IMAGE="$(docker compose images -q image-derivatives)" python3 face-inference/test_derivatives.py
       - name: Require trusted HTTPS ingress readiness
         run: |
           curl --fail --silent --show-error --retry 20 --retry-connrefused \

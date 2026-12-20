@@ -335,15 +335,20 @@ distinct from wheel availability.
 
 ## Reproducible verification
 
-The base Compose deployment also runs `image-derivatives`, a separate private,
-read-only renderer built from this Dockerfile's `image-tools` stage, without model
-weights. It shares the checked codec/EXIF decoder but has its own one-request
-admission limit, killable child and 1.5-GiB container. It emits stripped-metadata
-JPEG previews with maximum dimensions 512, 1280 and 2560, without upscaling.
+The base Compose deployment runs `image-derivatives` from the `renderer` stage of
+`face-inference/Dockerfile`. This private .NET 10 Native AOT service uses NetVips
+and a checksum-pinned libvips build with the same decoder-only libheif/libde265
+as inference. It needs neither Python nor model weights at runtime. The service
+admits one image at a time (20 MiB, 64 MP) and runs a disposable child with a
+45-second deadline inside the read-only 1.5-GiB container. It decodes once,
+materializes a bounded working image and emits metadata-free quality-85 JPEGs
+with maximum dimensions 512, 1280 and 2560, without upscaling.
 Display previews convert embedded ICC profiles to sRGB before stripping metadata;
 invalid profiles are rejected explicitly. This display-only conversion does not
 change the legacy ML RGB convention or imply HDR/gain-map tone mapping.
-Catalog binds renderer responses to the original SHA-256 and stores fixed
+Only Catalog has access to S3 on this path. It streams the original to the
+renderer, validates the [binary response](005-api-compatibility.md) against
+the original SHA-256 and stores fixed
 variants as S3 objects. Public `GET /v1/assets/{id}/preview?size=512|1280|2560` applies live
 Library authorization; omitting size retains the 512 contract. Unsupported sizes
 fail with 400. Old/missing variants are created on demand. Renderer outages never
@@ -352,7 +357,16 @@ The existing `hasPreview` field is a publication-time hint, not a permanent
 negative capability: clients may request a missing variant even when it is false.
 Video/GIF preview frames retain the bounded ffmpeg path.
 
-On 2026-10-31, the generated 6048x8064 HEIC fixture (8,217,272 bytes on local
+Run the container contracts with Pillow installed. The synthetic cases need
+no model or photo downloads; the HEIC and Display P3 cases additionally use
+the optional fixtures below and pillow-heif.
+
+```sh
+docker compose build image-derivatives
+NEPHOS_RENDERER_IMAGE=nephos-dev-image-derivatives face-inference/.venv/bin/python face-inference/test_derivatives.py
+```
+
+Before the Native AOT migration, on 2026-10-31, the generated 6048x8064 HEIC fixture (8,217,272 bytes on local
 arm64) passed actual uploaded-file processing and matched its existing named
 JPEG identity. In isolated production-limited Linux arm64 containers, peak child
 RSS was 416,848 KiB for inference and 390,612 KiB for rendering. Both completed
