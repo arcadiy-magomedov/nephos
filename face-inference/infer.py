@@ -1,96 +1,149 @@
-"""Private CPU inference. No URLs, filenames, or network access from media input."""
+"""Private CPU ONNX Runtime face inference (SCRFD-10G + CVLFace DFA + AdaFace ViT-B KP-RPE)."""
+
+from __future__ import annotations
 
 import hashlib
 import json
 import logging
 import os
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 os.environ.setdefault("OMP_NUM_THREADS", "1")
+
 import cv2
 import numpy as np
+import onnxruntime as ort
+from align import MIN_FACE_SIDE_USABLE, align_with_dfa, classify_quality
 from decoder import MAX_BYTES, ImageRejected, decode_working_rgb
+from model_manifest import verify_models
+from scrfd import detect_faces
 from worker_pool import apply_worker_limits, serve_worker
 
-MODEL_VERSION = "yunet-2023mar-sface-2021dec-8f2383e4-0ba9fbfa"
-PREPROCESS_VERSION = "exif-rgb-max1280-align5-v1"
+MODEL_VERSION = "scrfd10g-dfa-kprpe-vitb-wf12m-v2"
+PREPROCESS_VERSION = "exif-rgb-scrfd640-dfa160-kprpe112-v2"
+EMBEDDING_DIM = 512
+_DEFAULT_WORKER_MEMORY_BYTES = int(2.2 * 1024**3)
 cv2.setNumThreads(1)
 cv2.ocl.setUseOpenCL(False)
 
 
-def verify_models(root=None):
-    root = Path(__file__).resolve().parent if root is None else Path(root)
-    manifest = json.loads((root / "models.json").read_text())
-    for model in manifest["models"]:
-        if hashlib.sha256((root / "models" / model["file"]).read_bytes()).hexdigest() != model["sha256"]:
-            raise RuntimeError("model_integrity")
-    return root, manifest
+@dataclass(frozen=True)
+class LoadedModels:
+    detector: ort.InferenceSession
+    aligner: ort.InferenceSession
+    recognizer: ort.InferenceSession
 
 
-def load_models(root=None):
-    root, manifest = verify_models(root)
-    detector = cv2.FaceDetectorYN.create(
-        str(root / "models" / manifest["models"][0]["file"]), "", (320, 320), 0.9, 0.3, 5000
+def _make_session(path: Path) -> ort.InferenceSession:
+    options = ort.SessionOptions()
+    options.intra_op_num_threads = max(1, min(4, int(os.environ.get("ORT_INTRA_OP_THREADS", "1"))))
+    options.inter_op_num_threads = 1
+    options.enable_mem_pattern = True
+    options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    return ort.InferenceSession(str(path), sess_options=options, providers=["CPUExecutionProvider"])
+
+
+_CACHED_MODELS: LoadedModels | None = None
+
+
+def load_models(root: Path | str | None = None) -> LoadedModels:
+    base, manifest, _ = verify_models(root)
+    models_dir = base / "models"
+    return LoadedModels(
+        detector=_make_session(models_dir / manifest["detector"]["file"]),
+        aligner=_make_session(models_dir / manifest["aligner"]["file"]),
+        recognizer=_make_session(models_dir / manifest["recognizer"]["file"]),
     )
-    recognizer = cv2.FaceRecognizerSF.create(str(root / "models" / manifest["models"][1]["file"]), "")
-    return detector, recognizer
 
 
-def analyze(data, models=None):
+def _default_models() -> LoadedModels:
+    global _CACHED_MODELS
+    if _CACHED_MODELS is None:
+        _CACHED_MODELS = load_models()
+    return _CACHED_MODELS
+
+
+def _extract_embedding(
+    recognizer: ort.InferenceSession, rgb_112: np.ndarray, keypoints_norm: np.ndarray
+) -> tuple[list[float], float]:
+    tensor = (rgb_112.astype(np.float32) / 255.0 - 0.5) / 0.5
+    tensor = np.ascontiguousarray(np.transpose(tensor, (2, 0, 1))[np.newaxis, ...], dtype=np.float32)
+    kps = np.ascontiguousarray(keypoints_norm.astype(np.float32)[np.newaxis, ...])
+    inputs = recognizer.get_inputs()
+    raw = recognizer.run(None, {inputs[0].name: tensor, inputs[1].name: kps})[0].reshape(-1)
+    if raw.shape != (EMBEDDING_DIM,) or not np.isfinite(raw).all():
+        raise ValueError("invalid_embedding")
+    norm = float(np.linalg.norm(raw))
+    if norm <= 0.0:
+        raise ValueError("invalid_embedding")
+    return (raw / norm).astype(np.float32).tolist(), norm
+
+
+def analyze(data: bytes, models: LoadedModels | None = None) -> dict:
     if not data or len(data) > MAX_BYTES:
         raise ImageRejected("payload_limit")
-    if models is None:
-        root, manifest = verify_models()
+    loaded = _default_models() if models is None else models
     working, original_dimensions = decode_working_rgb(data)
     try:
-        image = np.array(working)[:, :, ::-1].copy()
+        rgb = np.array(working, dtype=np.uint8, copy=True)
     finally:
         working.close()
-    height, width = image.shape[:2]
-    scale = min(1.0, 1280 / max(width, height))
-    small = cv2.resize(image, (round(width * scale), round(height * scale)))
-    if models is None:
-        detector = cv2.FaceDetectorYN.create(
-            str(root / "models" / manifest["models"][0]["file"]), "", (small.shape[1], small.shape[0]), 0.9, 0.3, 5000
-        )
-        recognizer = cv2.FaceRecognizerSF.create(str(root / "models" / manifest["models"][1]["file"]), "")
-    else:
-        detector, recognizer = models
-        detector.setInputSize((small.shape[1], small.shape[0]))
-    _, detections = detector.detect(small)
-    faces = []
-    if detections is not None:
-        if len(detections) > 64:
-            raise ValueError("face_count_limit")
-        for detection in sorted(detections, key=lambda x: (float(x[0]), float(x[1]))):
-            detection[:14] /= scale
-            x, y, w, h = [float(v) for v in detection[:4]]
-            left, top = max(0.0, x), max(0.0, y)
-            right, bottom = min(float(width), x + w), min(float(height), y + h)
-            if right <= left or bottom <= top:
-                continue
-            usable = min(w, h) >= 48
-            embedding = None
-            if usable:
-                aligned = recognizer.alignCrop(image, detection)
-                vector = recognizer.feature(aligned).flatten()
-                norm = float(np.linalg.norm(vector))
-                if not np.isfinite(vector).all() or norm <= 0:
-                    raise ValueError("invalid_embedding")
-                embedding = (vector / norm).tolist()
+
+    height, width = rgb.shape[:2]
+    detections = detect_faces(loaded.detector, rgb)
+    if len(detections) > 64:
+        raise ValueError("face_count_limit")
+
+    faces: list[dict] = []
+    for det in detections:
+        box_w = det.x2 - det.x1
+        box_h = det.y2 - det.y1
+        min_side = min(box_w, box_h)
+        if min_side < MIN_FACE_SIDE_USABLE:
             faces.append(
                 {
-                    "x": left / width,
-                    "y": top / height,
-                    "width": (right - left) / width,
-                    "height": (bottom - top) / height,
-                    "confidence": float(detection[-1]),
-                    "quality": "usable" if usable else "too_small",
-                    "embedding": embedding,
+                    "x": det.x1 / width,
+                    "y": det.y1 / height,
+                    "width": box_w / width,
+                    "height": box_h / height,
+                    "confidence": det.score,
+                    "quality": "too_small",
+                    "qualityScore": 0.0,
+                    "embeddingNorm": None,
+                    "poseScore": None,
+                    "embedding": None,
                 }
             )
+            continue
+
+        aligned = align_with_dfa(loaded.aligner, rgb, det.x1, det.y1, det.x2, det.y2, det.keypoints)
+        embedding, embedding_norm = _extract_embedding(loaded.recognizer, aligned.rgb_112, aligned.keypoints_norm)
+        quality, quality_score = classify_quality(
+            min_side_px=min_side,
+            det_confidence=det.score,
+            dfa_score=aligned.dfa_score,
+            pose_score=aligned.pose_score,
+            sharpness=aligned.sharpness,
+            embedding_norm=embedding_norm,
+        )
+        faces.append(
+            {
+                "x": det.x1 / width,
+                "y": det.y1 / height,
+                "width": box_w / width,
+                "height": box_h / height,
+                "confidence": det.score,
+                "quality": quality,
+                "qualityScore": quality_score,
+                "embeddingNorm": round(embedding_norm, 6),
+                "poseScore": round(aligned.pose_score, 6),
+                "embedding": embedding if quality in ("anchor", "usable") else None,
+            }
+        )
+
     return {
         "modelVersion": MODEL_VERSION,
         "preprocessVersion": PREPROCESS_VERSION,
@@ -102,7 +155,7 @@ def analyze(data, models=None):
     }
 
 
-def _handle_worker_request(data, models):
+def _handle_worker_request(data: bytes, models: LoadedModels) -> tuple[bool, bytes]:
     try:
         return True, json.dumps(analyze(data, models=models), allow_nan=False).encode("utf-8")
     except ImageRejected as error:
@@ -111,7 +164,7 @@ def _handle_worker_request(data, models):
 
 if __name__ == "__main__":
     if "--worker" in sys.argv[1:]:
-        apply_worker_limits()
+        apply_worker_limits(default_bytes=_DEFAULT_WORKER_MEMORY_BYTES)
         hot_models = load_models()
         serve_worker(
             lambda payload: _handle_worker_request(payload, hot_models),
@@ -122,8 +175,8 @@ if __name__ == "__main__":
             if sys.platform == "linux":
                 import resource
 
-                resource.setrlimit(resource.RLIMIT_CPU, (40, 40))
-                resource.setrlimit(resource.RLIMIT_AS, (2 * 1024**3, 2 * 1024**3))
+                resource.setrlimit(resource.RLIMIT_CPU, (85, 85))
+                resource.setrlimit(resource.RLIMIT_AS, (_DEFAULT_WORKER_MEMORY_BYTES, _DEFAULT_WORKER_MEMORY_BYTES))
             print(json.dumps(analyze(sys.stdin.buffer.read(MAX_BYTES + 1)), allow_nan=False))
         except ImageRejected as error:
             print(json.dumps({"error": str(error)}))

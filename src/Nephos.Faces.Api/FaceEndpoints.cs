@@ -93,17 +93,19 @@ public static class FaceEndpoints
             await r.NegativeAsync(Owner(c), id, request.OtherId, ct) ? Results.NoContent() : Results.Conflict());
         group.MapDelete("/people/{id:guid}/negative-matches/{otherId:guid}", async (Guid id, Guid otherId, HttpContext c, IFaceRepository r, CancellationToken ct) =>
             await r.RemoveNegativeAsync(Owner(c), id, otherId, ct) ? Results.NoContent() : Results.NotFound());
+        group.MapPost("/cluster", async (HttpContext c, IFaceRepository r, CancellationToken ct) =>
+            Results.Ok(await r.ReclusterOwnerAsync(Owner(c), ct)));
         group.MapPut("/observations/{id:guid}/person", async (Guid id, AssignmentRequest request, HttpContext c, IFaceRepository r, CancellationToken ct) =>
         {
             if (request.NewPerson && request.PersonId is not null) return Results.BadRequest();
             return await r.AssignAsync(Owner(c), id, request, ct) ? Results.NoContent() : Results.NotFound();
         });
         group.MapGet("/observations", async (HttpContext c, IAnalysisSourceClient access, IFaceRepository r,
-            Guid? assetId, Guid? personId, int? limit, Guid? after, CancellationToken ct) =>
+            Guid? assetId, Guid? personId, bool? unclustered, int? limit, Guid? after, CancellationToken ct) =>
         {
             if (!ValidLimit(limit)) return Results.BadRequest();
             var pageSize = limit ?? 50;
-            var rows = await r.FacesAsync(Owner(c), assetId, personId, after, pageSize + 1, ct);
+            var rows = await r.FacesAsync(Owner(c), assetId, personId, after, pageSize + 1, ct, unclustered);
             var page = rows.Take(pageSize).ToArray();
             var allowed = await access.AuthorizeSourcesAsync(Owner(c), page.Select(f => f.AssetId).Distinct().ToArray(), ct);
             // Advance over revoked rows as well: filtering must not trap a cursor on inaccessible assets.

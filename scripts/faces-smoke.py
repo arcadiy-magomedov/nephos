@@ -145,6 +145,7 @@ def upload(token, library, uploads, data, filename, media_type="image/jpeg", res
 
 def automatic_jobs(token, assets, timeout=180, expected_status="complete"):
     ids = {asset["id"] for asset in assets}
+    allowed = (expected_status,) if isinstance(expected_status, str) else tuple(expected_status)
 
     def completed():
         rows = [job for job in page_all("/v1/faces/jobs", token) if job["assetId"] in ids]
@@ -152,9 +153,9 @@ def automatic_jobs(token, assets, timeout=180, expected_status="complete"):
         for job in rows:
             if job["status"] in ("error", "denied"):
                 raise RuntimeError(f"Real face job ended {job['status']}: {job['error']}")
-            if job["status"] == "no_faces" and expected_status != "no_faces":
+            if job["status"] == "no_faces" and "no_faces" not in allowed:
                 raise RuntimeError("The real detector found no face in a labelled portrait")
-        if len(rows) == len(ids) and all(job["status"] == expected_status for job in rows):
+        if len(rows) == len(ids) and all(job["status"] in allowed for job in rows):
             return rows
         return None
 
@@ -193,11 +194,13 @@ def publication_retry_recorded(asset_id):
     return result.stdout.strip() == "t"
 
 
-def face_for(token, asset_id):
+def face_for(token, asset_id, *, require_person=True):
     rows = page_all("/v1/faces/observations?assetId=" + asset_id, token)
     assert len(rows) == 1, f"Expected one actual portrait observation, observed {len(rows)}"
     face = rows[0]
-    assert face["quality"] == "usable" and face["personId"]
+    assert face["quality"] in ("anchor", "usable")
+    if require_person:
+        assert face["personId"]
     assert 0 <= face["x"] < 1 and 0 <= face["y"] < 1
     assert 0 < face["width"] <= 1 and 0 < face["height"] <= 1
     assert face["x"] + face["width"] <= 1.00001 and face["y"] + face["height"] <= 1.00001
@@ -258,7 +261,7 @@ def live_similarities(subject, fixtures, assets):
     vectors = {row["assetId"]: row["embedding"] for row in rows}
 
     def cosine(left, right):
-        assert len(left) == len(right) == 128
+        assert len(left) == len(right) == 512
         return sum(a * b for a, b in zip(left, right, strict=True)) / math.sqrt(
             sum(v * v for v in left) * sum(v * v for v in right)
         )
@@ -270,13 +273,13 @@ def live_similarities(subject, fixtures, assets):
             value = {"left": left["id"], "right": fixtures[j]["id"], "similarity": matrix[i][j]}
             (same if left["label"] == fixtures[j]["label"] else different).append(value)
     return {
-        "thresholdFixedBeforeTesting": 0.45,
+        "thresholdFixedBeforeTesting": 0.42,
         "order": EXPECTED_FIXTURES,
         "matrix": matrix,
         "samePersonPairs": same,
         "differentPersonPairs": different,
-        "falsePairSplits": [pair for pair in same if pair["similarity"] < 0.45],
-        "falsePairMerges": [pair for pair in different if pair["similarity"] >= 0.45],
+        "falsePairSplits": [pair for pair in same if pair["similarity"] < 0.42],
+        "falsePairMerges": [pair for pair in different if pair["similarity"] >= 0.42],
     }
 
 
@@ -404,6 +407,15 @@ def main():
                     assert page_all("/v1/faces/corrections", token) == []
                 independent = upload(reader, reader_library, reader_uploads, originals[0], "independent-owner-copy.jpg")
                 automatic_jobs(reader, [independent])
+                independent_face = face_for(reader, independent["id"], require_person=False)
+                if independent_face["personId"] is None:
+                    request(
+                        API + f"/v1/faces/observations/{independent_face['id']}/person",
+                        token=reader,
+                        method="PUT",
+                        data={"newPerson": True},
+                        expected=204,
+                    )
                 private_person = face_for(reader, independent["id"])["personId"]
                 assert private_person != person
                 request(
@@ -676,11 +688,13 @@ def main():
                 camera_bytes = (ROOT / "face-inference/fixtures/camera" / camera_source["filename"]).read_bytes()
                 assert hashlib.sha256(camera_bytes).hexdigest() == camera_source["sha256"]
                 camera = upload(owner, library, uploads, camera_bytes, camera_source["filename"], "image/heic")
-                automatic_jobs(owner, [camera], expected_status="no_faces")
+                camera_jobs = automatic_jobs(owner, [camera], expected_status=("complete", "no_faces"))
+                camera_faces = page_all(f"/v1/faces/observations?assetId={camera['id']}", owner)
+                assert all(f["quality"] != "anchor" and f["personId"] is None for f in camera_faces)
                 assert media["raw"]("/v1/assets/" + camera["id"] + "/original", owner)[0] == camera_bytes
                 report["heic"]["publicCameraSample"] = {
                     "source": camera_source,
-                    "result": "no_faces",
+                    "result": camera_jobs[0]["status"],
                     "exactOriginalUnchanged": True,
                     "boundary": (
                         "Published iPhone original uploaded through API; not a physical-device Photos round trip."

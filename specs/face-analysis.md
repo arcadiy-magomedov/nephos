@@ -6,20 +6,48 @@ container. It does **not** make the entire platform complete.
 
 ## What runs
 
-* Actual YuNet detection, five-landmark alignment and SFace 128-dimensional,
-  normalized face embeddings; no external inference API.
+* **SCRFD-10G-KPS** (`det_10g.onnx`, InsightFace) detection + **CVLFace DFA MobileNet**
+  (`dfa_mobilenet.onnx`, exported from `minchul/cvlface_DFA_mobilenet`) five-landmark
+  alignment + **CVLFace AdaFace ViT-Base KP-RPE (WebFace12M)**
+  (`kprpe_vitb_webface12m.onnx`, exported from
+  `minchul/cvlface_adaface_vit_base_kprpe_webface12m`) **512-dimensional**,
+  L2-normalized face embeddings running on local CPU ONNX Runtime; no external
+  inference API and no PyTorch in the runtime container.
+* **Two-tier quality gating:** each detection records `quality`
+  (`anchor`, `usable`, `low_quality`, `too_small`), `qualityScore` (`[0, 1]`,
+  combining contrast-normalized Laplacian sharpness, 5-keypoint pose frontality,
+  face pixel size, and detector/aligner confidence), raw pre-normalization
+  `embeddingNorm` (`||z||`), and `poseScore` (`[0, 1]`). High-quality `anchor`
+  faces can seed clusters and update prototypes; medium-quality `usable` faces
+  can attach to existing people under a strict threshold without polluting
+  prototypes; `too_small`/`low_quality` faces keep tracked boxes with
+  `embedding: null`.
 * Durable PostgreSQL jobs with unique `(owner, asset, source SHA-256, pipeline
   version)`, claim leases, five bounded attempts, backoff, explicit retry,
   `queued/running/complete/no_faces/error/denied` states and stale-lease fencing.
 * Separate observations, generated clusters, stable people, manual track
   assignments, reversible merge redirects, aliases, negative matches and
   append-only correction history. A merge is a cluster association, **not training**.
-* Cosine threshold **0.45**, ambiguity margin **0.05**, with two-stage matching
-  behind `IFaceVectorIndex`: per-person normalized centroids (`person_centroids`,
-  stored per unmerged person so merge/unmerge stay lossless) recall the top 64
-  candidate people, then up to eight highest-confidence representatives per
-  candidate person are scored under the exact existing threshold, ambiguity, and
-  exclusion rules. These constants were fixed before testing the six portraits.
+* **Hybrid Two-Stage Constrained Clustering** behind `IFaceVectorIndex`:
+  * **Stage 1 (Online Multi-Prototype Matching):** per-person multi-prototype
+    sub-centroids (`person_prototypes`, up to **K = 6** normalized 512-D
+    prototypes per unmerged person so aging/pose eras stay distinct and
+    merge/unmerge remain lossless) recall the top 64 candidate people, then up to
+    12 highest-quality representatives per candidate person are scored with
+    cosine threshold (**0.42** for `anchor`, **0.48** for `usable`), ambiguity
+    margin **0.05**, same-photo cannot-link, `track_exclusions`, and
+    `negative_matches`. Unmatched faces enter the unclustered pool rather than
+    fabricating 1-photo stranger people.
+  * **Stage 2 (Constrained ARO + CPM Leiden Batch Clustering):** triggered
+    automatically after anchor-bearing jobs when unclustered faces are present
+    and manually via `POST /v1/faces/cluster`. Builds a sparse mutual-kNN /
+    Approximate Rank-Order (ARO) + strong-cosine affinity graph, runs
+    deterministic Constant Potts Model (CPM) Leiden community detection with hard
+    `cannot-link` (same-asset detections, `negative_matches`, `track_exclusions`)
+    and `must-link` (manual pins, user merges), and materializes new unnamed
+    people only when a coherent cluster spans at least **2 distinct assets**
+    (`MinClusterAssets = 2`) with `anchor` support — suppressing isolated
+    strangers while following aging chains.
 * Every public route validates a JWT (with in-flight token introspection
   coalescing) and checks live enabled membership via Library's private internal
   endpoint (`GET /internal/v1/analysis/owners/{subject}/access`). A user's
@@ -111,7 +139,7 @@ additional secrets live in ignored mode-0600 `.env.faces` (also excluded by the
 existing root Docker build context). Dedicated
 `faces_owner` runs migrations; `faces_app` has only runtime table permissions.
 Face inference is on a Docker `internal: true` network with no public port,
-read-only filesystem, 1 CPU, 1.5 GiB RAM and 32 PID limit. The API has a
+read-only filesystem, 1 CPU, 2.5 GiB RAM and 32 PID limit. The API has a
 development-only loopback endpoint on port 18085.
 
 For canonical HTTPS deployment, apply Compose overlays in this order:
@@ -147,8 +175,9 @@ and UUID `after`, and return `{items,next}`. Empty filtered pages can still have
 | `DELETE /people/{id}/merge` | Undo that source redirect; names and original groups survive |
 | `POST /people/{id}/negative-matches` | `{"otherId":"..."}`; rejects contradictory future merges |
 | `DELETE /people/{id}/negative-matches/{otherId}` | Remove an incorrect negative constraint, retaining its correction history |
-| `GET /observations[?assetId=...&personId=...]` | Stable track IDs, normalized boxes, quality, provenance; **no embeddings** |
+| `GET /observations[?assetId=...&personId=...&unclustered=true]` | Stable track IDs, normalized boxes, quality/score/pose/norm, provenance; **no embeddings** |
 | `PUT /observations/{id}/person` | `{"newPerson":true}` splits; `{"personId":"..."}` assigns; `{"personId":null}` explicitly marks unknown |
+| `POST /cluster` | Run constrained ARO + CPM Leiden clustering over the owner's active-version observations and refresh prototypes |
 | `GET /people/{id}/assets` | Bounded currently-authorized asset IDs; follows merge redirects |
 | `GET /corrections` | Owner-private bounded correction metadata |
 
@@ -175,10 +204,12 @@ returns the SHA-256 of the unchanged original upload.
 Animated images, HEIF sequences, multiple independent top-level images,
 non-HEVC HEIF codecs and sampled video frames are not supported.
 Unsupported images never become a `no_faces` success. An image without
-detections is `no_faces`; detections smaller than 48 pixels are preserved as
-`too_small` with no embedding/person (unknown), not forcibly identified.
-Unlabelled high-quality clusters have stable IDs but null names, not guessed
-names. A person name is supplied by the user.
+detections is `no_faces`; detections smaller than 32 pixels are preserved as
+`too_small` with no embedding/person (unknown), and faces failing quality/norm
+gates are recorded as `low_quality` without embedding, not forcibly identified.
+Unlabelled clusters require at least two distinct-asset `anchor` detections and
+have stable IDs with null names, not guessed names. A person name is supplied by
+the user.
 
 A merge keeps the destination's name; an unnamed destination inherits a named
 source. All source names and aliases remain searchable without overwriting the
@@ -186,20 +217,25 @@ destination or changing its editable alias list. Undo separates the original
 groups and retains their labels. Migration `006` repairs previously unnamed
 destinations only when merged sources have one distinct name; conflicting names
 remain searchable but are not selected arbitrarily.
-`usable` means only the detector confidence/size gates passed; it is not a
-sharpness or liveness guarantee. These identities must never authorize access,
-replace passkeys, or make biometric authentication decisions.
+`anchor` and `usable` mean the detector, aligner, pose, and pre-norm quality
+gates passed; they are not sharpness or liveness guarantees. These identities
+must never authorize access, replace passkeys, or make biometric authentication
+decisions.
 
 EXIF transpose happens before detection/alignment; boxes are relative to the
-upright full-resolution image (`exif-normalized`). Detection downsizes to a
-maximum dimension of 1280; SFace receives an aligned face crop, not the entire original.
+upright full-resolution image (`exif-normalized`). SCRFD-10G detects on a
+letterboxed 640×640 working view (upscaling to 1280×1280 when needed for larger
+images), DFA MobileNet refines 5 landmarks on a padded 160×160 face crop, and
+CVLFace AdaFace ViT-Base KP-RPE receives the similarity-aligned 112×112 RGB
+crop plus its aligned 5 keypoints, never the full original.
 For newly supported images above 32 million pixels, the decoded RGB canvas is
 first capped at 4096 pixels on its longest edge, before NumPy/OpenCV allocation.
 Returned width/height describe the upright original, while normalized coordinates
-map directly back to it. Inputs within the previous supported range keep their
-existing alignment preprocessing, avoiding invalidation of stored embeddings or
-manual identities. Migration `faces/004` retries previously failed inference jobs
-once; successfully completed annotations/corrections are not reset.
+map directly back to it. Because v2 changes both embeddings (128-D SFace to
+512-D AdaFace ViT-Base KP-RPE) and preprocessing, it uses a new frozen
+`pipeline_version`; old v1 observations remain untouched and incompatible
+vectors are never compared. Run `python3 scripts/faces-backfill.py` to queue
+re-analysis under v2.
 For HEIF, libheif first applies container `irot`/`imir` transforms and grid
 assembly; pillow-heif clears descriptive EXIF orientation to prevent applying
 the same rotation twice. EXIF-only rotation without HEIF transforms is not
@@ -222,10 +258,10 @@ Any future color-management or tone-mapping change needs a coordinated
 preprocessing-version bump and reprocessing policy.
 
 Inference concurrency defaults to one pre-warmed, killable child with a
-45-second per-request wall timeout. Children recycle after 200 requests;
-Linux address-space budgets are divided across the configured workers.
-The container has a 1.5-GiB memory ceiling. Model checksums are verified on startup
-and when a worker loads its models. Native decoder isolation is resource containment, not a proof of
+90-second per-request wall timeout (120-second `faces-worker` deadline). Children
+recycle after 200 requests; Linux address-space budgets are divided across the
+configured workers. The container has a 2.5-GiB memory ceiling. Model checksums
+are verified on startup and when a worker loads its models. Native decoder isolation is resource containment, not a proof of
 absence of decoder vulnerabilities. Production needs ordinary dependency patching.
 HEIF uses one decode thread, keeps libheif's security limits enabled, and checks
 container structure/frame count and dimensions before pixel loading (and
@@ -239,24 +275,28 @@ implemented by this service. This does not claim whole-platform completion.
 
 ## Model weights licenses and reproducibility
 
-OpenCV Zoo revision: `48b10fa505aeb51fbd127fc60a5c660040e823b7`.
-The pinned model-directory READMEs expressly say **all files in the directory**
-are licensed under the respective license; this covers the ONNX weights, not
-merely the OpenCV Python library. Those READMEs and full licenses are retained in
-`face-inference/licenses/`; upstream provenance and lengths are in
+All v2 face models are intended for **non-commercial research and personal
+self-hosted use only** (not commercial redistribution). Upstream code for
+InsightFace and CVLFace is MIT-licensed, while the pretrained weights carry
+non-commercial dataset/research restrictions. Licenses and upstream provenance
+notices are retained in `face-inference/licenses/` and `/opt/models/licenses`;
+pinned URLs, commit revisions, lengths and SHA-256 digests are in
 `face-inference/models.json`. Commands and source paths in this document are
 relative to the repository root.
 
-| Model | Weight license | Bytes | SHA-256 |
-|---|---|---:|---|
-| `face_detection_yunet_2023mar.onnx` | MIT, Shiqi Yu | 232589 | `8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4` |
-| `face_recognition_sface_2021dec.onnx` | Apache-2.0; SFace contributed by Yaoyao Zhong, ONNX conversion by Chengrui Wang | 38696353 | `0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79` |
+| Upstream artifact | Role & exported ONNX | Weight license | Bytes | SHA-256 |
+|---|---|---|---:|---|
+| InsightFace `buffalo_l.zip` (`model-zoo` release) → `det_10g.onnx` | SCRFD-10G-KPS detector (`det_10g.onnx`) | Non-commercial research only (InsightFace) | 16923827 (`det_10g.onnx`) / 288621354 (zip) | `5838f7fe053675b1c7a08b633df49e7af5495cee0493c7dcf6697200b85b5b91` (`det_10g.onnx`) |
+| `minchul/cvlface_DFA_mobilenet` @ `8317e6dd` (`model.safetensors`) | 5-landmark aligner (`dfa_mobilenet.onnx`) | Code MIT; weights non-commercial dataset terms | 2007980 | `80b6e922e4c76c10d5e24061fe47cd96112d18689bf5ae7e34af52e641c18c4a` |
+| `minchul/cvlface_adaface_vit_base_kprpe_webface12m` @ `daefd501` (`model.safetensors`) | 512-D KP-RPE recognizer (`kprpe_vitb_webface12m.onnx`) | Code MIT; weights follow WebFace12M non-commercial research terms | 460344344 | `99d16ed4aac0fdf0fcc82526b9b70703f3ec8c3041bf1bf44bd22751536e65db` |
 
-Build downloads are bounded to the pinned lengths and SHA-256 verified. Model
-downloads happen at image build time, never from a user-controlled URL; runtime
-inference has no external network. Redistributing the image must retain included
-model licenses/attributions. No warranty about upstream training-data rights or
-generalization is implied by the weights' license.
+Build downloads are bounded to the pinned lengths and SHA-256 verified. CVLFace
+weights are loaded strictly from `safetensors` (no `torch.load` pickle execution
+and no `trust_remote_code`) in the Dockerfile's discarded `model-builder` stage,
+exported to ONNX opset 17, verified to `cosine >= 0.99999` against PyTorch, and
+copied into the lean ONNX Runtime CPU `inference` stage. Runtime inference has
+no PyTorch and no external network. No warranty about upstream training-data
+rights or generalization on a private family library is implied.
 
 ## HEIF dependencies, builds and licenses
 
@@ -378,8 +418,8 @@ automatically join their existing named JPEG identities, with unchanged original
 bytes/hashes and upright dimensions/boxes; an orientation-6 original produces
 470×640 upright coordinates. HEIC compound-primary/hidden-companion eligibility,
 backfill of a preexisting grid HEIC after the actual Faces outage, and the exact
-public iPhone 12 Pro camera original uploaded through the API (`no_faces`) are
-covered alongside the existing privacy, correction and restart checks.
+public iPhone 12 Pro camera original uploaded through the API (no anchor clusters
+created) are covered alongside the existing privacy, correction and restart checks.
 
 `fixtures/provenance.json` records original URLs, source pages, attribution,
 licenses, dates, source labels and SHA-256. No unauthorized copyrighted images
@@ -404,15 +444,15 @@ encoder settings make these repeatable codec fixtures on a pinned runtime;
 cross-platform encoders need not produce byte-identical compressed files.
 No generated HEIC is represented as an untouched camera original.
 
-`test_decoder.py` performs actual YuNet/SFace inference, verifies one nonempty
-128-dimensional embedding per portrait, cosine similarity >0.95 against its
+`test_decoder.py` performs actual SCRFD/DFA/KP-RPE inference, verifies one nonempty
+512-dimensional embedding per portrait, cosine similarity >0.95 against its
 original JPEG, normalized boxes and original hashes; all mirrored/rotated cases
 must match the upright embedding >0.99. It also checks 512px grid tiles, 10-bit
 SDR decoding, collection/sequence/codec/corruption/pixel/payload rejection,
-isolated child inference and the unchanged HTTP timeout policy.
+isolated child inference and the 90-second HTTP timeout policy.
 `fixtures/evaluate_heic.py` additionally checks JPEG-to-HEIC matching across
-**different photographs** of each source-labelled person using the unchanged
-0.45 threshold. Checked-in numerical evidence is
+**different photographs** of each source-labelled person using the v2
+0.42 threshold. Checked-in numerical evidence is
 `fixtures/heic-validation.json`; raw output remains in ignored `results/`.
 
 Separately, `fixtures/camera-source.json` identifies a public **iPhone 12 Pro**

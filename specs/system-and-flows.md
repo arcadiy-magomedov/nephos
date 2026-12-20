@@ -387,7 +387,7 @@ stateDiagram-v2
     Queued --> Running : FaceWorker claims job [attempts < 5, 3m lease]
     Running --> Running : Lease expired [attempts < 5, reclaimed]
 
-    Running --> Complete : Inference succeeded with >= 1 face [observations + clusters + centroids committed]
+    Running --> Complete : Inference succeeded with >= 1 face [observations + prototypes + constrained clustering committed]
     Running --> NoFaces : Inference succeeded with 0 faces
     Running --> Queued : Transient dependency error or 90s timeout [attempts < 5, quadratic backoff <= 300s]
     Running --> Error : Invalid media/provenance, attempts >= 5, or expired lease with attempts >= 5
@@ -412,7 +412,7 @@ stateDiagram-v2
 
 ```mermaid
 stateDiagram-v2
-    [*] --> UnnamedPerson : New face cluster created [name=null, redirect_id=null]
+    [*] --> UnnamedPerson : Constrained ARO + CPM Leiden clusters >= 2 distinct-asset anchors [or owner creates via split]
 
     UnnamedPerson --> NamedPerson : PUT /people/id/name [sets name and aliases]
     NamedPerson --> NamedPerson : PUT /people/id/name [updates name/aliases]
