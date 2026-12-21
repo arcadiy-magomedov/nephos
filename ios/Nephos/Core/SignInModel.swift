@@ -12,11 +12,9 @@ final class SignInModel {
     private(set) var message = ""
     private(set) var serverName = ""
     private(set) var signingOut = false
-    private(set) var hasUnfinishedEnrollment = false
     private(set) var accessDenied = false
     @ObservationIgnored private let store: any SessionStorage
-    @ObservationIgnored private let connect: (EnrollmentQR) async throws -> Connection
-    @ObservationIgnored private let exchange: (PendingEnrollment) async throws -> Credentials
+    @ObservationIgnored private let browser: QREnrollmentClient.Browser
     @ObservationIgnored private let renew: (@MainActor (Credentials) async throws -> Credentials)?
     @ObservationIgnored private let validate: @MainActor (AuthSession) async throws -> Void
     @ObservationIgnored private var auth: AuthSession?
@@ -25,14 +23,12 @@ final class SignInModel {
 
     init(
         store: any SessionStorage = KeychainStorage(),
-        connect: @escaping (EnrollmentQR) async throws -> Connection = QREnrollmentClient.connection,
-        exchange: @escaping (PendingEnrollment) async throws -> Credentials = QREnrollmentClient.exchange,
+        browser: @escaping QREnrollmentClient.Browser = { _ in throw QREnrollmentError.invalidCallback },
         renew: (@MainActor (Credentials) async throws -> Credentials)? = nil,
         validate: @escaping @MainActor (AuthSession) async throws -> Void = SignInModel.validateSession
     ) {
         self.store = store
-        self.connect = connect
-        self.exchange = exchange
+        self.browser = browser
         self.renew = renew
         self.validate = validate
     }
@@ -48,17 +44,8 @@ final class SignInModel {
             }
             let vault = try await self.store.vault()
             try Task.checkCancellation()
-            self.hasUnfinishedEnrollment = vault.current == nil && vault.pending != nil
             if let saved = vault.current {
                 try await self.establish(saved, restoringLocalContent: true)
-            } else if let pending = vault.pending {
-                guard pending.installationID == vault.installationID else { throw QREnrollmentError.invalidProof }
-                let connection = try await self.connect(pending.qr)
-                try Task.checkCancellation()
-                guard connection.hasSameIdentity(as: pending.connection) else {
-                    throw ClientError.invalid("The saved server identity changed. Contact your administrator.")
-                }
-                try await self.finish(pending)
             } else {
                 self.screen = .welcome
             }
@@ -122,10 +109,9 @@ final class SignInModel {
                         """
                     )
                 }
-                try await AuthSession.revokeCredentials(saved, store: store)
+                try await AuthSession.revokeCredentials(saved)
             }
             try await store.remove()
-            hasUnfinishedEnrollment = false
             accessDenied = false
             serverName = ""
             message = remotely ? "" : "Signed out on this device. The server session was not revoked."
@@ -148,7 +134,6 @@ final class SignInModel {
         accessDenied = false
         do {
             try await store.remove()
-            hasUnfinishedEnrollment = false
             serverName = ""
             message = ClientError.signedOut.localizedDescription
             screen = .welcome
@@ -160,27 +145,12 @@ final class SignInModel {
 
     private func enroll(_ payload: String) async throws {
         let qr = try EnrollmentQR.parse(payload)
-        let connection = try await connect(qr)
+        let credentials = try await QREnrollmentClient.signIn(qr, browser: browser)
         try Task.checkCancellation()
-        let vault = try await store.update { vault in
-            if let saved = vault.pending, saved.qr == qr, saved.connection.hasSameIdentity(as: connection) {
-                guard saved.installationID == vault.installationID else { throw QREnrollmentError.invalidProof }
-            } else {
-                let created = try PendingEnrollment(
-                    qr: qr, connection: connection, installationID: vault.installationID)
-                vault.pending = created
-            }
+        try await store.update { vault in
+            try Task.checkCancellation()
+            vault.save(credentials)
         }
-        try Task.checkCancellation()
-        guard let pending = vault.pending else { throw QREnrollmentError.invalidProof }
-        try await finish(pending)
-    }
-
-    private func finish(_ pending: PendingEnrollment) async throws {
-        screen = .connecting
-        let credentials = try await exchange(pending)
-        try Task.checkCancellation()
-        try await store.update { try $0.commit(credentials, requestID: pending.requestID) }
         try Task.checkCancellation()
         try await establish(credentials)
     }
@@ -189,7 +159,6 @@ final class SignInModel {
         let session = AuthSession(credentials: credentials, store: store, renew: renew)
         auth?.invalidate()
         auth = session
-        hasUnfinishedEnrollment = false
         serverName = credentials.connection.baseURL.host ?? credentials.connection.baseURL.absoluteString
         // Local Photos needs no server authorization. Protected requests still authenticate independently.
         if restoringLocalContent { screen = .signedIn }
@@ -225,13 +194,11 @@ final class SignInModel {
                 guard generation == version else { return }
                 auth?.invalidate()
                 auth = nil
-                hasUnfinishedEnrollment = false
                 accessDenied = false
                 screen = .welcome
                 message = error.localizedDescription
             } catch {
                 guard generation == version else { return }
-                hasUnfinishedEnrollment = false
                 screen = .recovery
                 message = error.localizedDescription
             }
@@ -245,18 +212,13 @@ final class SignInModel {
             return
         }
         do {
-            if let qrError = error as? QREnrollmentError, qrError.invalidatesEnrollment {
-                try await store.update { $0.pending = nil }
-            }
             let vault = try await store.vault()
             guard generation == version else { return }
-            hasUnfinishedEnrollment = vault.current == nil && vault.pending != nil
-            screen = vault.current != nil || vault.pending != nil ? .recovery : .qrError
+            screen = vault.current != nil ? .recovery : .qrError
             message =
                 AuthSession.isCancelled(error) ? "Connection interrupted. Please retry." : error.localizedDescription
         } catch {
             guard generation == version else { return }
-            hasUnfinishedEnrollment = false
             screen = .recovery
             message = error.localizedDescription
         }

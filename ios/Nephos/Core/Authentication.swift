@@ -4,12 +4,14 @@ import Security
 
 struct OIDCDiscovery: Decodable, Sendable {
     let issuer: String
+    let authorizationEndpoint: URL
     let tokenEndpoint: URL
     let jwksURI: URL
     let revocationEndpoint: URL?
 
     enum CodingKeys: String, CodingKey {
         case issuer
+        case authorizationEndpoint = "authorization_endpoint"
         case tokenEndpoint = "token_endpoint"
         case jwksURI = "jwks_uri"
         case revocationEndpoint = "revocation_endpoint"
@@ -78,18 +80,22 @@ enum Keychain {
     static func vault() throws -> EnrollmentVault {
         lock.lock()
         defer { lock.unlock() }
-        if let data = try read(account: "accounts-v1") {
-            return try JSONDecoder().decode(EnrollmentVault.self, from: data)
+        // The installation UUID scopes the upload database. Never decode old credentials or pending actions.
+        struct Installation: Decodable { let installationID: UUID }
+        let vault: EnrollmentVault
+        if let data = try read(account: "accounts-v2") {
+            vault = try JSONDecoder().decode(EnrollmentVault.self, from: data)
+        } else {
+            let old = try read(account: "accounts-v1")
+            let id = old.flatMap { try? JSONDecoder().decode(Installation.self, from: $0).installationID }
+            vault = EnrollmentVault(installationID: id ?? UUID())
+            try write(try JSONEncoder().encode(vault), account: "accounts-v2")
         }
-        var vault = EnrollmentVault()
-        if let data = try read(account: "current") {
-            vault.save(try JSONDecoder().decode(Credentials.self, from: data))
-        }
-        try write(try JSONEncoder().encode(vault), account: "accounts-v1")
-        // Delete the legacy item only after the new atomic account-bound record exists.
-        let status = SecItemDelete(query(account: "current") as CFDictionary)
-        guard status == errSecSuccess || status == errSecItemNotFound else {
-            throw ClientError.invalid("Unable to finish secure session migration.")
+        for account in ["current", "accounts-v1"] where try read(account: account) != nil {
+            let status = SecItemDelete(query(account: account) as CFDictionary)
+            guard status == errSecSuccess || status == errSecItemNotFound else {
+                throw ClientError.invalid("Unable to clear the previous sign-in.")
+            }
         }
         return vault
     }
@@ -99,47 +105,39 @@ enum Keychain {
         defer { lock.unlock() }
         var value = try vault()
         try change(&value)
-        try write(try JSONEncoder().encode(value), account: "accounts-v1")
+        try write(try JSONEncoder().encode(value), account: "accounts-v2")
         return value
     }
-    static func save(_ credentials: Credentials) throws {
-        try update { $0.save(credentials) }
+    static func remove() throws {
+        try update { $0.current = nil }
     }
-    static func refresh(_ credentials: Credentials, previous: Credentials) throws {
-        try update { try $0.refresh(credentials, previous: previous) }
-    }
-    static func load() throws -> Credentials? { try vault().current }
-    static func prepare(qr: EnrollmentQR, connection: Connection) throws -> PendingEnrollment {
-        var result: PendingEnrollment?
-        try update { value in
-            if let pending = value.pending, pending.qr == qr, pending.connection == connection {
-                guard pending.installationID == value.installationID else { throw QREnrollmentError.invalidProof }
-                result = pending
-            } else {
-                let pending = try PendingEnrollment(
-                    qr: qr, connection: connection, installationID: value.installationID,
-                    deviceName: "Nephos iPhone")
-                value.pending = pending
-                result = pending
+
+    #if UI_QUALIFICATION
+        static func checkMigration() throws {
+            guard Bundle.main.bundleIdentifier == "app.nephos.ui-qualification" else {
+                throw ClientError.invalid("Expected isolated test bundle.")
+            }
+            let status = SecItemDelete(query() as CFDictionary)
+            guard status == errSecSuccess || status == errSecItemNotFound else {
+                throw ClientError.invalid("Unable to reset fixture.")
+            }
+            let installation = UUID()
+            let data = try JSONSerialization.data(withJSONObject: [
+                "installationID": installation.uuidString, "activeAccount": "obsolete",
+                "sessions": ["obsolete": "fixture"], "pending": ["secret": "fixture"],
+            ])
+            try write(data, account: "accounts-v1")
+            try write(data, account: "current")
+            let migrated = try vault()
+            guard migrated.current == nil, migrated.installationID == installation,
+                try read(account: "accounts-v1") == nil, try read(account: "current") == nil
+            else { throw ClientError.invalid("Legacy credentials survived migration.") }
+            try remove()
+            guard try vault().installationID == installation else {
+                throw ClientError.invalid("Upload identity changed.")
             }
         }
-        guard let result else { throw QREnrollmentError.invalidProof }
-        return result
-    }
-    static func commit(_ credentials: Credentials, requestID: UUID) throws {
-        try update { try $0.commit(credentials, requestID: requestID) }
-    }
-    static func cancelEnrollment() throws {
-        try update { $0.pending = nil }
-    }
-    static func remove() throws {
-        lock.lock()
-        defer { lock.unlock() }
-        let status = SecItemDelete(query() as CFDictionary)
-        guard status == errSecSuccess || status == errSecItemNotFound else {
-            throw ClientError.invalid("Unable to remove the Keychain session.")
-        }
-    }
+    #endif
 }
 
 @MainActor
@@ -165,13 +163,18 @@ final class AuthSession: AccessTokenProviding {
     }
 
     nonisolated static func discovery(_ connection: Connection) async throws -> OIDCDiscovery {
+        guard !connection.config.serverId.isEmpty, connection.config.clientId == "nephos-ios",
+            connection.config.issuer == connection.baseURL.absoluteString + "/realms/nephos"
+        else { throw ClientError.invalid("The server advertised an unsupported authentication contract.") }
         let issuer = try URLPolicy.validate(connection.config.issuer)
         let doc = try await HTTP.json(
             OIDCDiscovery.self, HTTP.request(issuer.appendingPathComponent(".well-known/openid-configuration")))
         guard doc.issuer == connection.config.issuer else {
             throw ClientError.invalid("OIDC issuer mismatch.")
         }
-        for endpoint in [doc.tokenEndpoint, doc.jwksURI, doc.revocationEndpoint].compactMap({ $0 }) {
+        for endpoint in [doc.authorizationEndpoint, doc.tokenEndpoint, doc.jwksURI, doc.revocationEndpoint].compactMap({
+            $0
+        }) {
             _ = try URLPolicy.validate(endpoint.absoluteString)
             guard URLPolicy.sameOrigin(issuer, endpoint) else {
                 throw ClientError.invalid("OIDC endpoint is outside the approved issuer origin.")
@@ -188,11 +191,11 @@ final class AuthSession: AccessTokenProviding {
             let updated: Credentials
             if let renew = self.renew {
                 updated = try await renew(saved)
+                guard self.generation == expectedGeneration else { throw CancellationError() }
+                try await self.store.update { try $0.refresh(updated, previous: saved) }
             } else {
-                updated = try await Self.renewCredentials(saved, store: self.store)
+                updated = try await SessionRenewal.shared.refresh(saved, store: self.store)
             }
-            guard self.generation == expectedGeneration else { throw CancellationError() }
-            try await self.store.update { try $0.refresh(updated, previous: saved) }
             guard self.generation == expectedGeneration else { throw CancellationError() }
             self.credentials = updated
             return updated.accessToken
@@ -218,13 +221,13 @@ final class AuthSession: AccessTokenProviding {
         refreshTask = nil
         credentials = nil
     }
-    nonisolated static func renewCredentials(_ saved: Credentials, store: any SessionStorage = KeychainStorage())
+    nonisolated static func renewCredentials(_ saved: Credentials)
         async throws
         -> Credentials
     {
         guard let refresh = saved.refreshToken, !refresh.isEmpty else { throw ClientError.signedOut }
+        let key = try saved.proofKey()
         let discovery = try await discovery(saved.connection)
-        let key = try await proofKey(for: saved, store: store)
         let (data, response) = try await OAuthTransport.post(
             discovery.tokenEndpoint,
             fields: [
@@ -239,53 +242,31 @@ final class AuthSession: AccessTokenProviding {
         try await JWTVerifier.verifyAccess(
             tokens.accessToken, discovery: discovery, clientID: saved.connection.config.clientId,
             subject: saved.subject)
-        if let thumbprint = saved.dpopKeyThumbprint {
-            guard let replacement = tokens.refreshToken else {
-                throw ClientError.invalid(
-                    "The server omitted the bound renewal credential. Your session has been kept.")
-            }
-            try RefreshTokenClaims.validateResponseCredential(
-                replacement, issuer: discovery.issuer, clientID: saved.connection.config.clientId,
-                subject: saved.subject, thumbprint: thumbprint)
-        }
         var updated = saved
         updated.accessToken = tokens.accessToken
-        updated.refreshToken = tokens.refreshToken ?? saved.refreshToken
+        if let replacement = tokens.refreshToken {
+            try RefreshTokenClaims.validateResponseCredential(
+                replacement, issuer: discovery.issuer, clientID: saved.connection.config.clientId,
+                subject: saved.subject, thumbprint: key.thumbprint)
+            updated.refreshToken = replacement
+        }
         updated.expiresAt = Date().addingTimeInterval(tokens.expiresIn)
         return updated
     }
-    nonisolated static func revokeCredentials(_ saved: Credentials, store: any SessionStorage) async throws {
+    nonisolated static func revokeCredentials(_ saved: Credentials) async throws {
         let discovery = try await discovery(saved.connection)
         guard let endpoint = discovery.revocationEndpoint, let refresh = saved.refreshToken else {
             throw ClientError.invalid("Remote sign-out is unavailable. You can still sign out on this device only.")
         }
-        let key = try await proofKey(for: saved, store: store)
         let (_, response) = try await OAuthTransport.post(
             endpoint,
             fields: [
                 "client_id": saved.connection.config.clientId, "token": refresh, "token_type_hint": "refresh_token",
-            ], key: key)
+            ], key: saved.proofKey())
         guard response.statusCode == 200 else {
             throw ClientError.http(
                 response.statusCode, "The server has not confirmed sign-out. Retry or sign out on this device only.")
         }
-    }
-
-    nonisolated static func proofKey(for saved: Credentials, store: any SessionStorage) async throws -> DPoPKey? {
-        guard let expected = saved.dpopKeyThumbprint else { return nil }
-        let vault = try await store.vault()
-        let account = AccountIdentity.key(connection: saved.connection, subject: saved.subject)
-        guard vault.activeAccount == account, vault.current?.nonce == saved.nonce,
-            let persisted = vault.deviceKeys[account]
-        else {
-            throw ClientError.invalid("The saved device key is unavailable. Retry after unlocking your device.")
-        }
-        let key = DPoPKey(signingKey: DeviceSigningKey(persisted: persisted))
-        let thumbprint = try await Task.detached { try key.thumbprint }.value
-        guard thumbprint == expected else {
-            throw ClientError.invalid("The saved device key does not match this session. No credentials were changed.")
-        }
-        return key
     }
 }
 

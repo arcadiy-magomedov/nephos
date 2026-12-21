@@ -1,3 +1,4 @@
+import CryptoKit
 import SwiftUI
 import UIKit
 
@@ -36,10 +37,25 @@ final class QualificationApp: UIResponder, UIApplicationDelegate {
         case "local-gallery":
             window?.rootViewController = UIHostingController(rootView: LocalGalleryQualification())
         case "qr-native-checks":
-            try await Task.detached { try QRNativeQualification.checkPersistence() }.value
+            try await Task.detached { try Keychain.checkMigration() }.value
+            try await checkBootstrap()
             show("QR native checks passed")
-        case "qr-real-login":
-            try await showRealLogin(environment)
+        case "passkey-fixture":
+            #if DEBUG && UI_QUALIFICATION && targetEnvironment(simulator)
+                await checkPasskeyFixture(environment["NEPHOS_PASSKEY_FIXTURE"])
+            #else
+                throw QREnrollmentError.invalidQR
+            #endif
+        case "qr-image-contract":
+            guard let path = Bundle.main.object(forInfoDictionaryKey: "QualificationImagePath") as? String
+            else { throw QREnrollmentError.invalidQR }
+            let qr = try await Task.detached {
+                let image = try Data(contentsOf: URL(fileURLWithPath: path))
+                return try EnrollmentQR.parse(QRImageDecoder.payload(image))
+            }.value
+            guard qr.enrollment != nil else { throw QREnrollmentError.invalidQR }
+            try await checkBootstrap(enrollment: qr)
+            show("Enrollment image and PKCE passed")
         default:
             try await KeychainStorage().remove()
             let model = SignInModel()
@@ -49,88 +65,143 @@ final class QualificationApp: UIResponder, UIApplicationDelegate {
         }
     }
 
-    private func showRealLogin(_ environment: [String: String]) async throws {
-        switch environment["NEPHOS_QR_PHASE"] {
-        case "prepare":
-            try await prepareRequest(environment)
-            show("QR request persisted")
-        case "discard-response":
-            guard let pending = try await KeychainStorage().vault().pending else {
-                throw QREnrollmentError.invalidProof
+    #if DEBUG && UI_QUALIFICATION && targetEnvironment(simulator)
+        private func fixtureQR(at origin: URL) async throws -> EnrollmentQR {
+            var request = HTTP.request(origin.appendingPathComponent("fixture/qr"))
+            request.setValue("image/png", forHTTPHeaderField: "Accept")
+            let image = try await HTTP.data(request, maximum: 32 * 1024 * 1024)
+            let qr = try await Task.detached {
+                try EnrollmentQR.parse(QRImageDecoder.payload(image))
+            }.value
+            guard qr.server == origin, qr.enrollment != nil else { throw QREnrollmentError.invalidQR }
+            return qr
+        }
+
+        private func fixtureCallback(for url: URL, origin: URL) async throws -> URL {
+            guard URLPolicy.sameOrigin(origin, url) else { throw QREnrollmentError.invalidQR }
+            var post = HTTP.request(
+                origin.appendingPathComponent("fixture/browser"), method: "POST",
+                body: Data(url.absoluteString.utf8), contentType: "text/plain; charset=utf-8")
+            post.setValue("text/plain", forHTTPHeaderField: "Accept")
+            post.timeoutInterval = 90
+            let response = try await HTTP.data(post, maximum: 32 * 1024)
+            guard let text = String(data: response, encoding: .utf8),
+                let callback = URL(string: text.trimmingCharacters(in: .newlines), encodingInvalidCharacters: false)
+            else { throw QREnrollmentError.invalidCallback }
+            return callback
+        }
+
+        private func verifyRevokedRefresh(_ current: Credentials) async throws {
+            do {
+                _ = try await AuthSession.renewCredentials(current)
+                throw ClientError.invalid("Revocation was not enforced.")
+            } catch ClientError.signedOut {}
+        }
+
+        private func checkPasskeyFixture(_ raw: String?) async {
+            struct Libraries: Decodable, Sendable { let items: [UploadLibrary] }
+            var stage = "origin"
+            let store = KeychainStorage()
+            do {
+                guard let raw, let origin = URL(string: raw), let port = origin.port, (1...65535).contains(port),
+                    raw == "https://localhost:\(port)", Bundle.main.bundleIdentifier == "app.nephos.ui-qualification"
+                else { throw QREnrollmentError.invalidQR }
+                stage = "reset"
+                try await store.remove()
+                stage = "image"
+                let qr = try await fixtureQR(at: origin)
+                stage = "discovery"
+                let signedIn = try await QREnrollmentClient.signIn(qr) { url in
+                    let setup = url == qr.enrollment
+                    stage = setup ? "enrollment" : "authorization"
+                    let callback = try await self.fixtureCallback(for: url, origin: origin)
+                    stage = setup ? "enrolled" : "exchange"
+                    return callback
+                }
+                stage = "keychain"
+                try await store.update { $0.save(signedIn) }
+                guard let restored = try await KeychainStorage().vault().current,
+                    restored.subject == signedIn.subject, restored.refreshToken == signedIn.refreshToken,
+                    restored.deviceKey == signedIn.deviceKey
+                else { throw ClientError.signedOut }
+                stage = "renewal"
+                let session = AuthSession(credentials: restored, store: store)
+                let access = try await session.recoverAccessToken(rejected: restored.accessToken)
+                guard let renewed = try await store.vault().current, renewed.accessToken == access,
+                    renewed.deviceThumbprint == restored.deviceThumbprint, renewed.subject == restored.subject,
+                    renewed.refreshToken == session.credentials?.refreshToken
+                else { throw ClientError.signedOut }
+                stage = "catalog"
+                let api = API(connection: renewed.connection, auth: session)
+                defer { api.invalidate() }
+                _ = try await api.json(Libraries.self, "v1/libraries", query: [URLQueryItem(name: "limit", value: "1")])
+                stage = "revoke"
+                guard let current = try await store.vault().current else { throw ClientError.signedOut }
+                try await AuthSession.revokeCredentials(current)
+                stage = "revoked-refresh"
+                try await verifyRevokedRefresh(current)
+                stage = "cleanup"
+                try await session.signOut()
+                guard try await store.vault().current == nil else { throw ClientError.signedOut }
+                show("Passkey fixture passed")
+            } catch {
+                let code = errorCode(error)
+                do { try await store.remove() } catch { stage = "cleanup" }
+                show("QR_STAGE=\(stage) QR_ERROR=\(code)")
             }
-            _ = try await QREnrollmentClient.exchange(pending)
-            show("QR response deliberately lost")
-        case "discard-refresh-response":
-            _ = try await AuthSession.renewCredentials(boundCredentials())
-            show("Refresh response deliberately lost")
-        case "revoke":
-            try await AuthSession.revokeCredentials(boundCredentials(), store: KeychainStorage())
-            show("Remote revocation confirmed")
-        case "reject-revoked":
-            try await checkRevocation()
-        case "refresh":
-            try await KeychainStorage().update { vault in
-                guard let account = vault.activeAccount, vault.current != nil else { throw ClientError.signedOut }
-                vault.sessions[account]?.expiresAt = .distantPast
+        }
+    #endif
+
+    private func checkBootstrap(enrollment: EnrollmentQR? = nil) async throws {
+        let origin = enrollment?.server.absoluteString ?? "https://photos.example.test"
+        let issuer = origin + "/realms/nephos"
+        let oidc = issuer + "/protocol/openid-connect"
+        let discovery = OIDCDiscovery(
+            issuer: issuer, authorizationEndpoint: URL(string: oidc + "/auth")!,
+            tokenEndpoint: URL(string: oidc + "/token")!, jwksURI: URL(string: oidc + "/certs")!,
+            revocationEndpoint: nil)
+        for setup in [true, false] {
+            var fields: [String: Any] = ["version": 2, "server": origin]
+            if setup {
+                fields["enrollment"] =
+                    enrollment?.enrollment?.absoluteString
+                    ?? issuer + "/login-actions/action-token?key=fixture&client_id=nephos-ios"
             }
-            try await showRestoredSession()
-        case "restore":
-            try await showRestoredSession()
-        default:
-            throw ClientError.invalid("Unknown qualification phase.")
+            let data = try JSONSerialization.data(withJSONObject: fields)
+            guard let payload = String(data: data, encoding: .utf8) else { throw QREnrollmentError.invalidQR }
+            let qr = try EnrollmentQR.parse(payload)
+            var needsSetup = setup
+            var challenge: String?
+            let (_, form) = try await QREnrollmentClient.authorize(qr, discovery: discovery) { url in
+                if needsSetup {
+                    guard url == qr.enrollment else { throw QREnrollmentError.invalidQR }
+                    needsSetup = false
+                    return URL(string: "nephos://oauth/enrolled")!
+                }
+                guard url.absoluteString.hasPrefix(oidc + "/auth?"),
+                    let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems,
+                    query.contains(URLQueryItem(name: "client_id", value: "nephos-ios")),
+                    query.contains(URLQueryItem(name: "redirect_uri", value: "nephos://oauth/callback")),
+                    query.contains(URLQueryItem(name: "response_type", value: "code")),
+                    query.contains(URLQueryItem(name: "scope", value: "openid offline_access")),
+                    query.contains(URLQueryItem(name: "code_challenge_method", value: "S256")),
+                    !query.contains(where: { ["key", "code_verifier", "dpop_jkt"].contains($0.name) }),
+                    let state = query.first(where: { $0.name == "state" })?.value
+                else { throw QREnrollmentError.invalidCallback }
+                challenge = query.first(where: { $0.name == "code_challenge" })?.value
+                return URL(string: "nephos://oauth/callback?state=\(state)&code=fixture")!
+            }
+            guard !needsSetup, let verifier = form["code_verifier"], verifier.count == 43,
+                challenge == Hashing.base64URL(Data(SHA256.hash(data: Data(verifier.utf8)))),
+                form["grant_type"] == "authorization_code"
+            else { throw QREnrollmentError.invalidCallback }
         }
-    }
-
-    private func prepareRequest(_ environment: [String: String]) async throws {
-        try await KeychainStorage().remove()
-        guard let path = environment["NEPHOS_QR_IMAGE"] else { throw QREnrollmentError.invalidQR }
-        let raw = try QRImageDecoder.payload(Data(contentsOf: URL(fileURLWithPath: path)))
-        let qr = try EnrollmentQR.parse(raw)
-        let connection = try await QREnrollmentClient.connection(for: qr)
-        _ = try await Task.detached { try Keychain.prepare(qr: qr, connection: connection) }.value
-    }
-
-    private func boundCredentials() async throws -> Credentials {
-        guard let saved = try await KeychainStorage().vault().current, saved.dpopKeyThumbprint != nil else {
-            throw ClientError.invalid("A bound session is required.")
-        }
-        return saved
-    }
-
-    private func checkRevocation() async throws {
-        let model = SignInModel()
-        await model.restore()
-        guard model.screen == .welcome, try await KeychainStorage().vault().current == nil else {
-            throw ClientError.invalid("Revocation did not invalidate the saved session.")
-        }
-        show("Revoked session rejected")
-    }
-
-    private func showRestoredSession() async throws {
-        let model = SignInModel()
-        await model.restore()
-        guard model.screen == .signedIn, model.message.isEmpty else {
-            throw ClientError.invalid("Session restoration failed.")
-        }
-        guard try await KeychainStorage().vault().current?.dpopKeyThumbprint != nil else {
-            throw ClientError.invalid("Restoration silently lost device binding.")
-        }
-        window?.rootViewController = UIHostingController(rootView: AppRootView(model: model))
     }
 
     private func errorCode(_ error: Error) -> String {
         if let error = error as? QREnrollmentError { return error.rawValue }
         if let error = error as? URLError { return "url:\(error.code.rawValue)" }
         if case ClientError.http(let status, _) = error { return "http:\(status)" }
-        if case ClientError.invalid(let reason) = error {
-            return [
-                "Only signed RS256 identity tokens are supported.": "jwt-algorithm",
-                "Identity token signature is invalid.": "jwt-signature",
-                "Access token identity or lifetime validation failed.": "access-claims",
-                "Refresh-token identity or device binding failed. Your session has been kept.": "refresh-claims",
-                "Identity token nonce validation failed.": "id-nonce",
-            ][reason] ?? "unexpected"
-        }
         return "unexpected"
     }
 

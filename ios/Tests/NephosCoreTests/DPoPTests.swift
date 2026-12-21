@@ -106,9 +106,6 @@ final class DPoPTests: XCTestCase {
                 URL(string: "https://photos.example.test/loop")!, fields: [:], key: key, session: session)
             XCTFail("Repeated nonce challenges must not create an unbounded retry loop")
         } catch ClientError.invalid {}
-        let (legacy, _) = try await OAuthTransport.post(
-            URL(string: "https://photos.example.test/token")!, fields: [:], session: session)
-        XCTAssertEqual((try JSONSerialization.jsonObject(with: legacy) as? [String: Bool])?["hasProof"], false)
     }
 
     func testRefreshClaimsRejectBindingDowngradeAndChangedIdentity() throws {
@@ -123,6 +120,11 @@ final class DPoPTests: XCTestCase {
                 clientID: "nephos-ios", subject: "account", thumbprint: "device-key", now: now)
         }
         try verify(original)
+        var serverManaged = original
+        serverManaged["exp"] = nil
+        try verify(serverManaged)
+        serverManaged["exp"] = 0
+        try verify(serverManaged)
         let replacements: [(String, Any?)] = [
             ("cnf", nil), ("cnf", ["jkt": "another-key"]), ("iss", "https://wrong.example.test"),
             ("sub", "other-account"), ("azp", "other-client"), ("typ", "Bearer"),

@@ -1,12 +1,49 @@
+import argparse
 import contextlib
 import io
 import json
+import plistlib
 import subprocess
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from qr_qualification import failure_summary
+from qr_qualification import configure_fixture, failure_summary, fixture_origin
+
+
+class PasskeyFixtureTests(unittest.TestCase):
+    def test_loopback_only(self):
+        self.assertEqual(fixture_origin("https://localhost:8443"), "https://localhost:8443")
+        for value in [
+            "http://localhost:8443",
+            "https://localhost",
+            "https://localhost:0",
+            "https://localhost:65536",
+            "https://localhost:443/",
+            "https://localhost:8443?key=secret",
+            "https://localhost:443@other.test",
+            "https://127.0.0.1:8443",
+            "https://other.test:443",
+        ]:
+            with self.assertRaises(argparse.ArgumentTypeError) as error:
+                fixture_origin(value)
+            self.assertNotIn(value, str(error.exception))
+
+    def test_bridge_only_sets_test_runner_environment(self):
+        origin = "https://localhost:8443"
+        for run in [
+            {"TestConfigurations": [{"TestTargets": [{"EnvironmentVariables": {"existing": "yes"}}]}]},
+            {"Tests": {"TestBundlePath": "Tests", "EnvironmentVariables": {"existing": "yes"}}},
+        ]:
+            with (
+                patch.object(Path, "read_bytes", return_value=plistlib.dumps(run)),
+                patch.object(Path, "write_bytes") as write,
+            ):
+                configure_fixture(Path("run.xctestrun"), origin)
+                updated = plistlib.loads(write.call_args.args[0])
+                target = updated.get("Tests") or updated["TestConfigurations"][0]["TestTargets"][0]
+                self.assertEqual(target["EnvironmentVariables"], {"existing": "yes", "NEPHOS_PASSKEY_FIXTURE": origin})
+                self.assertNotIn("UITargetAppEnvironmentVariables", target)
 
 
 class SafeFailureSummaryTests(unittest.TestCase):

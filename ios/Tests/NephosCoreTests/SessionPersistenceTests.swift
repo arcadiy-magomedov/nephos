@@ -41,7 +41,9 @@ private final class RenewalState {
 }
 
 final class SessionPersistenceTests: XCTestCase {
-    private func credentials(expiry: Date = .distantPast) -> Credentials {
+    private func credentials(expiry: Date = .distantPast, key: Data = Data(), thumbprint: String = "fixture")
+        -> Credentials
+    {
         Credentials(
             connection: Connection(
                 baseURL: URL(string: "https://photos.example.test")!,
@@ -50,25 +52,32 @@ final class SessionPersistenceTests: XCTestCase {
                     clientId: "nephos-ios", maxUploadBytes: nil, chunkSize: nil),
                 allowDevelopmentHTTP: false),
             subject: "test-account", nonce: "test-nonce", accessToken: "old-access",
-            refreshToken: "offline-refresh", expiresAt: expiry)
+            refreshToken: "offline-refresh", expiresAt: expiry, deviceKey: key, deviceThumbprint: thumbprint)
+    }
+
+    @MainActor
+    func testBoundKeyRestoresAndCannotBeReplacedDuringRefresh() throws {
+        let key = DPoPKey(signingKey: try DeviceSigningKey.generate())
+        let thumbprint = try key.thumbprint
+        let saved = credentials(key: key.signingKey.persisted, thumbprint: thumbprint)
+        let store = try MemorySessionStorage(saved)
+        let restored = try XCTUnwrap(store.vault().current)
+        XCTAssertEqual(try restored.proofKey().thumbprint, thumbprint)
+        let wrongKey = try DeviceSigningKey.generate()
+        let mismatched = credentials(key: wrongKey.persisted, thumbprint: thumbprint)
+        XCTAssertThrowsError(try mismatched.proofKey())
+        XCTAssertThrowsError(try store.update { try $0.refresh(mismatched, previous: restored) })
+        XCTAssertThrowsError(try credentials(thumbprint: thumbprint).proofKey())
+        XCTAssertEqual(try store.vault().current?.deviceKey, saved.deviceKey)
     }
 
     func testOnlyDefinitiveInvalidGrantRequiresSignInAgain() throws {
-        for reason in ["Offline user session not found", "Refresh token expired"] {
+        for reason in ["Offline user session not found", "Refresh token expired", "Token is not active", ""] {
             let data = try JSONSerialization.data(
                 withJSONObject: ["error": "invalid_grant", "error_description": reason])
             XCTAssertThrowsError(try OAuthResponse.tokens(data, status: 400)) {
                 guard case ClientError.signedOut = $0 else {
                     return XCTFail("Must invalidate the rejected refresh token")
-                }
-            }
-        }
-        for reason in ["DPoP proof is missing", "Token is not active", "Unrecognized failure", ""] {
-            let data = try JSONSerialization.data(
-                withJSONObject: ["error": "invalid_grant", "error_description": reason])
-            XCTAssertThrowsError(try OAuthResponse.tokens(data, status: 400)) {
-                guard case ClientError.http = $0 else {
-                    return XCTFail("Unknown or proof failures must preserve sessions")
                 }
             }
         }
@@ -294,87 +303,5 @@ extension SessionPersistenceTests {
         store.writeFails = false
         let result = try await auth.accessToken()
         XCTAssertEqual(result, "renewed")
-    }
-
-    @MainActor
-    func testBoundKeyRestoresWithoutReplacementAndMissingKeyKeepsCredentials() async throws {
-        let key = DPoPKey(signingKey: try DeviceSigningKey.generate())
-        var saved = credentials()
-        saved.dpopKeyThumbprint = try key.thumbprint
-        let bound = saved
-        let store = try MemorySessionStorage(bound)
-        let account = AccountIdentity.key(connection: bound.connection, subject: bound.subject)
-        try store.update { $0.deviceKeys[account] = key.signingKey.persisted }
-        let restored = try await AuthSession.proofKey(for: bound, store: store)
-        XCTAssertEqual(try restored?.thumbprint, bound.dpopKeyThumbprint)
-        var downgraded = bound
-        downgraded.dpopKeyThumbprint = nil
-        let replacement = downgraded
-        XCTAssertThrowsError(try store.update { try $0.refresh(replacement, previous: bound) })
-        try store.update { $0.deviceKeys[account] = nil }
-        do {
-            _ = try await AuthSession.proofKey(for: bound, store: store)
-            XCTFail("Missing keys must not be regenerated or retried as bearer credentials")
-        } catch ClientError.invalid {}
-        XCTAssertEqual(try store.vault().current?.dpopKeyThumbprint, bound.dpopKeyThumbprint)
-        XCTAssertEqual(try store.vault().current?.refreshToken, bound.refreshToken)
-    }
-
-    @MainActor
-    func testLegacyCredentialsDoNotAutomaticallyAdoptEnrollmentKey() async throws {
-        let saved = credentials()
-        let store = try MemorySessionStorage(saved)
-        let account = AccountIdentity.key(connection: saved.connection, subject: saved.subject)
-        let key = try DeviceSigningKey.generate()
-        try store.update { $0.deviceKeys[account] = key.persisted }
-        let proof = try await AuthSession.proofKey(for: saved, store: store)
-        XCTAssertNil(proof)
-        let restored = try XCTUnwrap(store.vault().current)
-        XCTAssertNil(restored.dpopKeyThumbprint)
-        XCTAssertNil(restored.connection.persistentLogin)
-    }
-
-    @MainActor
-    func testEnrollmentProofAndConfigurationErrorsPreserveRecoveryKey() async throws {
-        let connection = credentials().connection
-        let qr = EnrollmentQR(
-            version: 1, origin: connection.baseURL.absoluteString, inviteId: UUID().uuidString.lowercased(),
-            secret: Hashing.base64URL(Data(repeating: 3, count: 32)))
-        for error in [
-            QREnrollmentError.invalidRequest, .invalidProof, .invalidChallenge, .invalidScope, .unavailable,
-        ] {
-            let store = try MemorySessionStorage(nil)
-            let pending = try PendingEnrollment(
-                qr: qr, connection: connection, installationID: store.vault().installationID)
-            try store.update { $0.pending = pending }
-            let model = SignInModel(
-                store: store, connect: { _ in connection }, exchange: { _ in throw error }, validate: { _ in })
-            await model.restore()
-            XCTAssertEqual(model.screen, .recovery)
-            XCTAssertEqual(try store.vault().pending?.requestID, pending.requestID)
-            XCTAssertEqual(try store.vault().pending?.privateKey, pending.privateKey)
-        }
-    }
-
-    @MainActor
-    func testRemoteSignOutCannotSilentlyDiscardUnfinishedEnrollment() async throws {
-        let store = try MemorySessionStorage(nil)
-        let connection = credentials().connection
-        let qr = EnrollmentQR(
-            version: 1, origin: connection.baseURL.absoluteString, inviteId: UUID().uuidString.lowercased(),
-            secret: Hashing.base64URL(Data(repeating: 3, count: 32)))
-        let pending = try PendingEnrollment(
-            qr: qr, connection: connection, installationID: store.vault().installationID)
-        try store.update { $0.pending = pending }
-        let model = SignInModel(store: store, validate: { _ in })
-        await model.signOut(remotely: true)
-        XCTAssertEqual(model.screen, .recovery)
-        XCTAssertTrue(model.message.contains("not confirmed"))
-        XCTAssertEqual(try store.vault().pending?.requestID, pending.requestID)
-        await model.signOut()
-        XCTAssertEqual(model.screen, .welcome)
-        XCTAssertNil(try store.vault().pending)
-        XCTAssertFalse(model.hasUnfinishedEnrollment)
-        XCTAssertTrue(model.message.contains("not revoked"))
     }
 }

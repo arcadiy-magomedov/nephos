@@ -32,6 +32,36 @@ For existing installations, run `python3.12 scripts/upgrade-dev-env.py` before
 rebuilding. Preserve all active Compose/env overlays during upgrades. Environment
 edits alone do not rotate database, broker or identity credentials.
 
+### Tailscale Serve
+
+On the host enable MagicDNS and HTTPS certificates for its tailnet, then use
+the **full machine DNS name** (`machine.tailnet.ts.net`), not the short alias,
+LAN address or an IP. Enable Tailscale on the phone too. Inspect existing Serve
+routes before taking port 443. Do not use Funnel. Public certificate issuance
+puts the hostname, not the service, in public certificate transparency logs.
+
+```sh
+tailscale serve status
+sh scripts/tailnet.sh up -d --build
+tailscale serve --bg --https=443 http://127.0.0.1:18085
+tailscale serve status
+```
+
+The wrapper reads the local DNS name, verifies that HTTPS is enabled and layers
+`compose.tailscale.yaml` over `compose.tls.yaml`. Only loopback port 18085 feeds
+Serve. Caddy forwards the media API, OIDC discovery, login actions, protocol
+endpoints and browser resources; it sets the canonical HTTPS host and scheme.
+The operator stays at `http://localhost:18082`. Do not start another LAN or
+public TLS listener. On upgrade, back up the databases first, stop the old
+listener and wait for `admin-init` to succeed before enabling Serve.
+Check `/v1/config` and `/realms/nephos/.well-known/openid-configuration` over
+HTTPS; both must advertise the same issuer. A hostname change requires new
+passkey registration. The Mac, Docker and Tailscale must be running and awake.
+
+Use `sh scripts/tailnet.sh ps` and the same wrapper for subsequent Compose
+operations. To retire this mapping only, run `tailscale serve --https=443 off`
+and `sh scripts/tailnet.sh down` without deleting volumes.
+
 ## Optional services
 
 - **Faces:** follow [face analysis](face-analysis.md) for targeted installation
@@ -130,11 +160,10 @@ Archives contain plaintext media and credentials. Permissions and checksums are
 not encryption or authenticity protection. Do not publish archives or run restore
 tests against live volumes.
 
-Before accepting traffic after restore, invalidate restored QR invitation/receipt
-state, rotate the QR delivery generation/key and follow the session recovery
-instructions in [administration](administration.md) and
-[QR enrollment](qr-enrollment.md#configuration-and-migration). Do not restore
-operator sessions.
+Before accepting traffic after restore, revoke restored sessions and cancel
+registration invitations or wait out their validity, including any browser
+actions already begun. See [passkey enrollment](qr-enrollment.md#configuration-and-migration).
+Do not restore operator sessions.
 
 ## Stop
 

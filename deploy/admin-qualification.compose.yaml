@@ -1,5 +1,8 @@
 # Apply to a disposable base stack only; generate artifacts/admin-tls first.
 services:
+  admin-console:
+    environment:
+      NEPHOS_PUBLIC_ORIGIN: https://localhost:18443
   keycloak:
     environment:
       KC_HOSTNAME: https://localhost:18443

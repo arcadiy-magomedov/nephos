@@ -54,7 +54,7 @@ Supporting specifications:
 |---|---|
 | C01 | Support native OS integrations, with Swift/SwiftUI/UIKit selected for the iOS MVP and Android implementation/code sharing left open. |
 | C02 | Allow manual backend URL setup and permission-aware local server discovery, with explicit server trust and safe endpoint changes. |
-| C03 | Authenticate only administrator-provisioned users through the approved single-use QR bootstrap, then maintain a revocable, securely renewable device session without routine re-login. |
+| C03 | Authenticate only administrator-provisioned users through passkey registration and OIDC, then maintain a revocable, securely renewable device session without routine re-login. |
 | C04 | Access device photos/videos through supported OS APIs, honoring denied, limited, changed, and revoked permissions. |
 | C05 | Preserve complete supported original media resources and establish verifiable backup completion before allowing local removal. |
 | C06 | Persist resumable upload state and recover from interruption, duplicate callbacks, process death, and network changes. |
@@ -124,13 +124,11 @@ need an explicit supported trust-installation/rotation path.
 
 ### 3.3 C03 - Authentication
 
-Use the approved mobile QR flow: Sign in, Scan or Choose QR from Photos,
-Connecting, and a recoverable QR error. Only an administrator can provision the
-user and issue the single-use invitation. Follow the strict HTTPS origin,
-device-proof, immutable request journal, and bounded initial-delivery recovery
-contract in [QR enrollment](qr-enrollment.md). There is no
-email/PIN, browser, public registration, or password form in the rebuilt client.
-Legacy backend PIN compatibility does not change this mobile flow.
+Scan the administrator's five-minute registration QR or a reusable server QR.
+Complete any passkey setup in the system browser, then sign in via WebAuthn
+and OIDC authorization code with S256 PKCE. Only the second browser callback
+can supply a code for exchange. See [passkey enrollment](qr-enrollment.md).
+No public registration or PIN/password fallback is provided.
 
 The identity provider owns users, sessions, and token issuance. Validate the
 issuer, audience, signature, lifetime and ID-token nonce before saving
@@ -144,7 +142,7 @@ The persistent-login requirements in [R08](000-media-platform.md#38-r08---bootst
 are normative. The device session must survive token expiry, normal app/OS
 updates, restarts, suspension, reboot, network changes, and offline periods up
 to the configured 180-day inactivity timeout without another QR code. A device
-that has not successfully renewed for 180 days must be enrolled again. On
+that has not successfully renewed for 180 days must sign in again. On
 launch, restore the saved account without a visible session-refresh screen and
 keep local Photos browsing available while server validation runs silently.
 Foreground validation must preserve the current gallery/viewer and its position.
@@ -164,25 +162,12 @@ separate UX choice; biometrics are not sent to the server or substituted for OID
 Refresh through one serialized coordinator. Persist replacements before exposing
 them, prevent stale completion after sign-out, and recover a lost successful
 response on later launch without depending on a short grace period, within the
-configured inactivity window. DPoP is the default sender-constrained renewal
-design for new QR sign-ins. Server and native Simulator integration cover
-bounded loss/restart, revocation, and the 180-day session policy; separate
-real-service tests cover existing-realm upgrade and cross-replica replay rejection.
-Physical-device acceptance and live-deployment qualification remain separate. See the
-[server qualification status and wire contract](qr-enrollment.md#persistent-login-and-dpop-feasibility).
-Persist its key before requesting bound credentials. A fresh proof is required
-for every retry; never replay a previously signed proof. If nonces are requested,
-handle bounded retry with the correct server nonce and preserve the session.
-
-On confirmed revocation or permanent credential loss, stop unauthorized work and
-require a new administrator-issued QR. Do not treat every HTTP 400/401 or
-`invalid_grant` as proof of revocation: DPoP proof/key-binding failures can use
-the same OAuth error. Distinguish recoverable nonce, locked-key, configuration,
-and transport failures from terminal rejection. Never reinterpret an
-authorization error as an empty library or silently fall back to unbound renewal.
-
-WebAuthn, Associated Domains, and cross-platform biometric unlock remain
-separate, deferred alternatives. DPoP does not require adding these login methods.
+configured inactivity window. Use fresh DPoP proofs on code exchange, renewal
+and revocation. Keep the binding key in the device-local credential record.
+An interrupted initial exchange requires fresh passkey sign-in. The registration
+link is unnecessary if the credential already exists. Reject a changed key or
+issuer; never silently downgrade to bearer-only renewal. See the
+[session contract](qr-enrollment.md#persistent-sessions).
 
 ### 3.4 C04 - Device-library access
 
@@ -694,19 +679,15 @@ storage, including:
   replacement is saved. Relaunch both immediately and after any configured
   rotation/recovery grace period; the legitimate device still renews. Repeat
   across identity-service restart using persistent session storage.
-- For the DPoP candidate, renewal with a copied token but no proof or a different
+- For DPoP, renewal with a copied token but no proof or a different
   key fails. Reject reused proofs, wrong method/target, stale proofs, and invalid
   nonces, including requests to different replicas. Fresh same-key proof and
   valid nonce retry succeed; no fallback to bearer-only renewal occurs.
-- Confirm actual bound refresh credentials at initial QR issuance, receipt
-  recovery, subsequent renewal, and logout/revocation. Swapping the DPoP key in
-  a recovered enrollment must not change the session's binding.
-- Sign-out/revocation during renewal cannot resurrect the session. Device
-  revocation leaves another device working; account disablement stops all of
-  them. Permanent key loss explains the need for a new QR.
-- Verify physical-device key protection and available background signing
-  separately from simulator tests. Exercise migration of existing sessions;
-  document any exceptional re-enrollment before enforcement, not after rollout.
+- Confirm actual bound refresh credentials after the authorization code exchange,
+  subsequent renewal and logout. Revocation during renewal cannot resurrect a
+  session. Other devices remain usable until account disablement.
+- Verify hardware protection and background signing on a physical device.
+  The passkey cutover intentionally discards old sessions on both sides.
 
 ## 6. Platform references
 

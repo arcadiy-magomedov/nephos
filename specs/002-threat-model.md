@@ -127,63 +127,29 @@ remain release gates under R31.
 
 - **Preconditions/impact:** Incorrect OIDC/WebAuthn validation or disabled-user
   enforcement admits the wrong identity or preserves access.
-- **Established:** Keycloak OIDC tokens, QR enrollment and legacy PIN grants, short-lived
-  access tokens, offline device sessions, API-side token introspection, and
-  enabled application membership.
-- **Implemented controls:** Validate issuer, audience, signature and expiry;
-  validate the ID-token nonce on initial login; keep refresh tokens in Keychain;
-  introspect each API request; fail closed with 503 on identity-service outage.
-- **Implemented for new QR enrollments:** Sender-constrained renewable credentials
-  whose theft alone does not permit renewal elsewhere, with crash/lost-response
-  recovery that does not cause routine interactive login. DPoP-bound refresh
-  tokens are implemented on server/iOS for bounded recovery; see R08 and C03. Require fresh proofs,
-  key binding at issuance and recovery, replay rejection across replicas, and
-  no silent bearer-only fallback. A strict one-use rotation toggle without a
-  durable recovery path does not satisfy the persistent-login requirement.
-- **Open/residual:** The 8-digit PIN is a short-lived bearer credential. A
-  shoulder-surfer or compromised device can use it before consumption; a stolen
-  valid device credential remains usable until that device session is revoked.
-  Server and native Simulator DPoP qualification binds new QR refresh requests to the enrollment
-  key. The shipped realm and existing-realm bootstrap require it for new QR
-  enrollments; physical-device and live-deployment acceptance remain separate.
-  The checked-in realm uses a finite 180-day inactivity timeout.
-  Legacy sessions stay explicitly
-  unbound rather than being silently reauthenticated or rebound. Refresh-only
-  DPoP leaves short-lived access tokens as bearer credentials; full API
-  proof validation is a separate scope decision. DPoP cannot protect against
-  malicious code able to invoke the legitimate private key, and is not hardware
-  attestation. Do not claim indefinite bearer tokens are protected merely because
-  they are stored in Keychain.
-- **E2E:** Reject wrong issuer/audience, invalid/expired/replayed PINs, disabled
-  accounts and revoked sessions, including already-issued access and refresh
-  tokens. Verify identity-service outages return retryable failures. Qualify
-  stolen-token/wrong-key/replayed-proof rejection and delayed lost-refresh
-  recovery against the real provider before claiming sender-constrained renewal.
+- **Controls:** Known-user WebAuthn, authorization code with S256 PKCE, exact
+  callback and state, ID-token nonce, issuer, audience, signature and lifetime
+  validation. Check live token status and membership for each API operation;
+  identity outages fail closed. The app retains credentials on transient errors.
+- **Residual:** DPoP binds offline renewal to the device key, not API access.
+  A synced passkey can authorize a new session after an individual device is
+  revoked. Disable the account to stop all access. DPoP is not hardware attestation.
+- **E2E:** Verify account/session revocation, bearer rejection and renewal
+  recovery against the actual provider. Physical key protection is a separate gate.
 
-### T03 - PIN login as account takeover (F01)
+### T03 - Invitation disclosure and passkey enrollment (F01)
 
 **STRIDE:** spoofing, elevation of privilege, repudiation.
 
-- **Preconditions/impact:** Account substitution, PIN guessing or replay could
-  issue OIDC tokens for another known user.
-- **Specified/implemented:** Closed provisioning; account-bound 8-digit PINs,
-  30-minute expiry, atomic one-use consumption, peppered HMAC verifier, ten
-  attempts per account per 15 minutes, generic login errors, and no PIN in logs.
-  Public email-only PIN requests validate known enabled users, bound input,
-  enforce IP/email cooldowns and preserve active requests. Responses disclose
-  expiry only. The private service-key list decrypts account-bound AES-GCM
-  ciphertext from the same single-use record; consumption removes visibility.
-  Correct PIN exchange directly returns normal OIDC tokens; it is not a
-  passkey-enrollment-only grant.
-- **Open/residual:** PIN delivery is in person and depends on the operator
-  verifying the intended recipient. A screenshot or intercepted PIN can be
-  used until expiry/consumption. The grant/provider SPIs are Keycloak-version
-  coupled.
-  The explicit unavailable-account request response permits enumeration; IP
-  limits mitigate but do not eliminate distributed enumeration or request spam.
-- **E2E:** Swap account identifiers, guess, race and replay PINs, disable users,
-  revoke one device while preserving others, verify refresh and access token
-  rejection, and ensure identity-service outages do not authorize requests.
+- **Preconditions/impact:** Anyone who obtains a valid first-registration link
+  could register their own passkey for that account. DNS or origin changes can
+  prevent an existing passkey from being offered.
+- **Controls:** Operator verifies the recipient, shows a short-lived single-use
+  action only at issuance and cancels unused invitations. No direct PIN or QR
+  token issuance. Keep the private console off the tailnet edge, require trusted
+  HTTPS, restrict the action to the same issuer and never log the link.
+- **E2E:** Check cancellation, expiry, reuse, existing-credential and disabled-user
+  refusal. A registrar must revoke compromised credentials separately from sessions.
 
 ### T04 - Inconsistent media and representation authorization
 

@@ -25,7 +25,7 @@ dotnet restore Nephos.slnx --locked-mode
 dotnet format Nephos.slnx --verify-no-changes --no-restore
 npm ci --prefix scripts/admin-static
 npm run lint --prefix scripts/admin-static
-mvn -B -q -f deploy/keycloak/pin-provider/pom.xml clean verify
+mvn -B -q -f deploy/keycloak/admin-provider/pom.xml clean verify
 swift format lint --strict --recursive ios/Nephos ios/Tests ios/Qualification ios/Package.swift
 swiftlint lint --strict --config .swiftlint.yml
 python scripts/secret_scan.py --history

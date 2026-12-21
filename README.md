@@ -45,9 +45,10 @@ Open the [admin console](http://localhost:18082) and sign in as `admin` using
 `KEYCLOAK_ADMIN_PASSWORD` from `.env`. The local API is at
 `http://localhost:18080`. Administration stays private.
 
-For phone access, configure your DNS and trusted HTTPS endpoint using the
-[deployment instructions](specs/operations.md#https).
-Then create a user in the admin console and issue a QR code.
+For phone access on a tailnet, follow [MagicDNS and Tailscale Serve](specs/operations.md#tailscale-serve).
+The first passkey upgrade signs out existing mobile sessions. Keep the hostname
+stable: passkeys are scoped to it. Open **Users** in the local console, select
+the known user, and choose **Create registration QR code**.
 
 To launch the iOS app:
 
@@ -56,7 +57,10 @@ python3.12 ios/generate_project.py
 open ios/Nephos.xcodeproj
 ```
 
-Select your signing team and device in Xcode, run the app, and scan the QR code.
+Select your signing team and device in Xcode, run the app, and scan the private
+registration code within five minutes. Register a passkey in the system browser,
+return to Nephos and use the passkey to sign in. If the passkey is already
+available on another device, scan the **reusable server QR code** instead.
 Enable automatic backup in the app's settings.
 
 Stop the stack without deleting its data:

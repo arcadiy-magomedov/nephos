@@ -1,7 +1,7 @@
 {
   "realm": "nephos",
   "enabled": true,
-  "eventsListeners": ["jboss-logging", "nephos-enrollment"],
+  "eventsListeners": ["jboss-logging"],
   "adminEventsEnabled": true,
   "adminEventsDetailsEnabled": false,
   "registrationAllowed": false,
@@ -14,42 +14,33 @@
   "offlineSessionMaxLifespanEnabled": false,
   "clientProfiles": {
     "profiles": [{
-      "name": "nephos-persistent-login",
-      "executors": [{"executor": "nephos-persistent-login", "configuration": {}}]
+      "name": "nephos-ios-refresh-binding",
+      "executors": [{
+        "executor": "dpop-bind-enforcer",
+        "configuration": {"allow-only-refresh-token-binding": true}
+      }]
     }]
   },
   "clientPolicies": {
     "policies": [{
-      "name": "nephos-persistent-login",
+      "name": "nephos-ios-refresh-binding",
       "enabled": true,
-      "conditions": [{"condition": "client-access-type", "configuration": {"type": ["public"]}}],
-      "profiles": ["nephos-persistent-login"]
+      "conditions": [{"condition": "nephos-ios-token-endpoints", "configuration": {}}],
+      "profiles": ["nephos-ios-refresh-binding"]
     }]
   },
-  "smtpServer": {"host": "mailpit", "port": "1025", "from": "nephos@localhost", "fromDisplayName": "Nephos development"},
-  "browserFlow": "nephos-passkeys",
+  "browserFlow": "nephos-passkeys-v2",
   "webAuthnPolicyPasswordlessRpEntityName": "Nephos",
   "webAuthnPolicyPasswordlessRequireResidentKey": "Yes",
   "webAuthnPolicyPasswordlessUserVerificationRequirement": "required",
   "authenticationFlows": [
     {
-      "alias": "nephos-passkeys",
+      "alias": "nephos-passkeys-v2",
       "providerId": "basic-flow",
       "topLevel": true,
       "builtIn": false,
       "authenticationExecutions": [
-        {"authenticator": "auth-cookie", "requirement": "ALTERNATIVE", "priority": 10, "authenticatorFlow": false},
-        {"flowAlias": "nephos-passkey-form", "requirement": "ALTERNATIVE", "priority": 20, "authenticatorFlow": true}
-      ]
-    },
-    {
-      "alias": "nephos-passkey-form",
-      "providerId": "basic-flow",
-      "topLevel": false,
-      "builtIn": false,
-      "authenticationExecutions": [
-        {"authenticator": "auth-username-form", "requirement": "REQUIRED", "priority": 10, "authenticatorFlow": false},
-        {"authenticator": "webauthn-authenticator-passwordless", "requirement": "REQUIRED", "priority": 20, "authenticatorFlow": false}
+        {"authenticator": "webauthn-authenticator-passwordless", "requirement": "REQUIRED", "priority": 10, "authenticatorFlow": false}
       ]
     }
   ],
@@ -61,10 +52,10 @@
       "standardFlowEnabled": true,
       "directAccessGrantsEnabled": false,
       "implicitFlowEnabled": false,
-      "redirectUris": ["nephos://oauth/callback"],
+      "redirectUris": ["nephos://oauth/callback", "nephos://oauth/enrolled"],
       "defaultClientScopes": ["basic", "web-origins", "acr", "roles", "profile", "email"],
       "optionalClientScopes": ["offline_access"],
-      "attributes": {"pkce.code.challenge.method": "S256", "nephos.qr.dpop.required": "true"},
+      "attributes": {"pkce.code.challenge.method": "S256"},
       "protocol": "openid-connect",
       "protocolMappers": [
         {

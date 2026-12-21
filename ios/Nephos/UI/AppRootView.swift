@@ -66,7 +66,7 @@ struct AppRootView: View {
         } message: {
             Text(
                 """
-                You will need a new QR code to sign in again. Device-only sign-out removes saved credentials \
+                Use your server QR code and passkey to sign in again. Device-only sign-out removes saved credentials \
                 but does not revoke the server session.
                 """
             )

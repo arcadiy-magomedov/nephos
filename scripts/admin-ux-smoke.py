@@ -5,99 +5,36 @@ import base64
 import json
 import os
 import re
-import urllib.parse
 import uuid
 
 import smoke
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec
-from dpop_proof import proof, thumbprint
+from passkey_fixture import authenticator, browser_args, refresh, register, sign_in
 from playwright.sync_api import expect, sync_playwright
 
 
-def enroll_device(subject, name):
-    private = smoke.IDENTITY + "/realms/nephos/nephos-admin"
-    config = smoke.request(private + "/enrollment/config")
-    assert config["persistentLogin"]["refreshBinding"] == "dpop"
-    origin = urllib.parse.urlsplit(config["origin"])
-    forwarded = {
-        "X-Forwarded-Proto": origin.scheme,
-        "X-Forwarded-Host": origin.netloc,
-        "X-Forwarded-Port": str(origin.port or 443),
-    }
+def sign_in_twice(browser, subject, issuer):
     invite = smoke.request(
-        private + "/users/" + subject + "/invitations",
-        data={"commandId": str(uuid.uuid4())},
-        headers={**forwarded, "X-Nephos-Identity-Service-Key": smoke.ENV["IDENTITY_ADMIN_SERVICE_KEY"]},
-        expected=201,
+        smoke.IDENTITY + "/realms/nephos/nephos-admin/users/" + subject + "/invitations",
+        method="POST",
+        headers={"X-Nephos-Identity-Service-Key": smoke.ENV["IDENTITY_ADMIN_SERVICE_KEY"]},
     )
-    key = ec.generate_private_key(ec.SECP256R1())
-
-    def encode(value):
-        return base64.urlsafe_b64encode(value).rstrip(b"=").decode()
-
-    public = encode(
-        key.public_key().public_bytes(serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint)
-    )
-    request_id = str(uuid.uuid4())
-    challenge = smoke.request(
-        private + "/enrollment/challenge",
-        data={
-            "inviteId": invite["inviteId"],
-            "requestId": request_id,
-            "clientId": config["clientId"],
-            "publicKey": public,
-        },
-        headers=forwarded,
-    )
-    signed = base64.urlsafe_b64decode(challenge["challenge"] + "==")
-    token_url = smoke.IDENTITY + "/realms/nephos/protocol/openid-connect/token"
-    token = smoke.request(
-        token_url,
-        data=urllib.parse.urlencode(
-            {
-                "grant_type": config["grantType"],
-                "client_id": config["clientId"],
-                "invite_id": invite["inviteId"],
-                "invite_secret": invite["qr"]["secret"],
-                "request_id": request_id,
-                "public_key": public,
-                "challenge_id": challenge["challengeId"],
-                "signature": encode(key.sign(signed, ec.ECDSA(hashes.SHA256()))),
-                "device_name": name,
-                "nonce": str(uuid.uuid4()),
-                "scope": "openid offline_access",
-            }
-        ).encode(),
-        headers={
-            **forwarded,
-            "Content-Type": "application/x-www-form-urlencoded",
-            "DPoP": proof(key, config["issuer"] + "/protocol/openid-connect/token"),
-        },
-    )
-    claims = token_claims(token["id_token"])
-    assert claims.get("iss") == config["issuer"] and claims.get("sub") == subject
-    assert token_claims(token["refresh_token"])["cnf"]["jkt"] == thumbprint(key)
-    return token_url, token["refresh_token"], forwarded, config["issuer"], key
+    page = browser.new_page()
+    session, device = authenticator(page)
+    register(page, invite["qr"]["enrollment"])
+    assert len(session.send("WebAuthn.getCredentials", {"authenticatorId": device})["credentials"]) == 1
+    sessions = []
+    for _ in range(2):
+        key, tokens = sign_in(page, issuer)
+        claims = token_claims(tokens["id_token"])
+        assert claims["iss"] == issuer and claims["sub"] == subject
+        sessions.append((key, tokens["refresh_token"], claims["sid"]))
+    page.close()
+    assert sessions[0][2] != sessions[1][2]
+    return sessions
 
 
 def token_claims(token):
     return json.loads(base64.urlsafe_b64decode(token.split(".")[1] + "=="))
-
-
-def refresh_device(token_url, token, headers, expected, issuer, key):
-    return smoke.request(
-        token_url,
-        data=urllib.parse.urlencode(
-            {"grant_type": "refresh_token", "client_id": "nephos-ios", "refresh_token": token}
-        ).encode(),
-        headers={
-            **headers,
-            "Content-Type": "application/x-www-form-urlencoded",
-            "DPoP": proof(key, issuer + "/protocol/openid-connect/token"),
-        },
-        expected=expected,
-    )
 
 
 def main():
@@ -107,7 +44,7 @@ def main():
     admin_url = smoke.IDENTITY + "/admin/realms/nephos/users"
     try:
         with sync_playwright() as playwright:
-            browser = playwright.chromium.launch()
+            browser = playwright.chromium.launch(args=browser_args())
             page = browser.new_page()
             errors = []
             page.on("pageerror", lambda error: errors.append(type(error).__name__))
@@ -142,9 +79,11 @@ def main():
             records = smoke.request(admin_url + "?exact=true&username=" + username, token=smoke.admin_token())
             subject = records[0]["id"]
             expect(page.get_by_role("heading", name="UX qualification", exact=True)).to_be_visible()
-            page.get_by_role("button", name="Connect device", exact=True).click()
-            dialog = page.get_by_role("dialog", name="Connect device")
-            expect(dialog.get_by_role("img", name="Single-use QR code for signing in")).to_be_visible()
+            issue = page.get_by_role("button", name="Create registration QR code", exact=True)
+            issue.click()
+            dialog = page.get_by_role("dialog", name="Register first passkey")
+            registration = dialog.get_by_role("img", name="Single-use QR code for passkey registration")
+            expect(registration).to_be_visible()
             close = dialog.get_by_role("link", name="Close dialog")
             cancel = dialog.get_by_role("button", name="Cancel QR code")
             expect(close).to_be_focused()
@@ -157,8 +96,8 @@ def main():
             bounds, action = dialog.bounding_box(), cancel.bounding_box()
             assert abs(bounds["x"] + bounds["width"] / 2 - action["x"] - action["width"] / 2) < 1
             page.keyboard.press("Escape")
-            expect(page.get_by_role("button", name="Connect device", exact=True)).to_be_focused()
-            expect(page.get_by_text("An existing QR code is still active.", exact=False)).to_be_visible()
+            expect(page.get_by_role("heading", name="Passkey", exact=True)).to_be_focused()
+            expect(page.get_by_text("A new code replaces any active invitation.", exact=True)).to_be_visible()
             page.get_by_role("button", name="Cancel QR code", exact=True).click()
             expect(page.get_by_text("Invitation cancelled.", exact=False)).to_be_visible()
             state = {"value": "pending"}
@@ -168,9 +107,8 @@ def main():
 
             status_url = "**/invitations/*/status"
             page.route(status_url, simulated_status)
-            page.get_by_role("button", name="Connect device", exact=True).click()
-            dialog = page.get_by_role("dialog", name="Connect device")
-            expect(dialog.get_by_role("img", name="Single-use QR code for signing in")).to_be_visible()
+            issue.click()
+            expect(registration).to_be_visible()
             expect(dialog.get_by_role("link", name="Close dialog")).to_be_focused()
             cancel = dialog.get_by_role("button", name="Cancel QR code")
             cancel.focus()
@@ -180,24 +118,29 @@ def main():
             expect(dialog.locator("#invitation-state")).to_have_class(re.compile("status-warning"))
             expect(dialog.locator("#dialog-description")).to_have_text("The invitation can no longer be used.")
             expect(dialog.locator("#qr-warning")).not_to_be_visible()
-            expect(dialog.get_by_role("img", name="Single-use QR code for signing in")).not_to_be_visible()
+            expect(registration).not_to_be_visible()
             finished = dialog.get_by_role("link", name="Close", exact=True)
             expect(finished).to_be_focused()
             finished.click()
             page.unroute(status_url, simulated_status)
             page.get_by_role("button", name="Cancel QR code", exact=True).click()
             expect(page.get_by_text("Invitation cancelled.", exact=False)).to_be_visible()
-            token_url, other_token, forwarded, issuer, other_key = enroll_device(subject, "Other phone")
-            _, selected_token, _, _, selected_key = enroll_device(subject, "Selected phone")
+            issuer = smoke.request(smoke.API + "/v1/config")["issuer"]
+            (other_key, other_token, other_id), (selected_key, selected_token, selected_id) = sign_in_twice(
+                browser, subject, issuer
+            )
             page.reload()
-            other_row = page.locator(".device-row").filter(has_text="Other phone")
-            selected_row = page.locator(".device-row").filter(has_text="Selected phone")
-            expect(other_row).to_be_visible()
-            revoke = selected_row.get_by_role("link", name="Revoke device Selected phone")
+            expect(issue).not_to_be_visible()
+            page.get_by_role("link", name="Show reusable server QR code").click()
+            expect(page.get_by_role("img", name="Reusable server QR code")).to_be_visible()
+            page.goto(base + "/users/" + subject)
+            other = page.locator("#device-" + other_id)
+            revoke = page.locator("#device-" + selected_id)
+            expect(other).to_be_visible()
             revoke.click()
             dialog = page.get_by_role("dialog", name="Revoke device access?")
-            expect(dialog.locator(".selected-device")).to_contain_text("Selected phone")
-            expect(dialog.locator(".selected-device")).not_to_contain_text("Other phone")
+            expect(dialog.locator(".selected-device")).to_contain_text(selected_id[:8])
+            expect(dialog.locator(".selected-device")).not_to_contain_text(other_id[:8])
             cancel = dialog.get_by_role("link", name="Cancel", exact=True)
             confirm = dialog.get_by_role("button", name="Revoke device", exact=True)
             expect(cancel).to_be_focused()
@@ -225,9 +168,9 @@ def main():
                 "button", name="Revoke device", exact=True
             ).click()
             expect(page.get_by_text("Device access revoked.", exact=False)).to_be_visible()
-            expect(selected_row).not_to_be_visible()
-            expect(other_row).to_be_visible()
-            refreshed = refresh_device(token_url, other_token, forwarded, 200, issuer, other_key)
+            expect(revoke).not_to_be_visible()
+            expect(other).to_be_visible()
+            refreshed = refresh(issuer, other_key, other_token)
             assert refreshed["refresh_token"]
             for token_type in ("access_token", "id_token"):
                 claims = token_claims(refreshed[token_type])
@@ -236,7 +179,7 @@ def main():
                     token_type,
                     sorted(claims),
                 )
-            refresh_device(token_url, selected_token, forwarded, 400, issuer, selected_key)
+            refresh(issuer, selected_key, selected_token, expected=400)
             page.get_by_role("link", name="Edit profile", exact=True).click()
             page.get_by_label("Name", exact=True).fill("Updated UX qualification")
             page.get_by_role("button", name="Save", exact=True).click()

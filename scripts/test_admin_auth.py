@@ -1,5 +1,6 @@
 """Deterministic session, browser-boundary and signed OIDC claim regressions."""
 
+import json
 import logging
 import os
 import re
@@ -23,6 +24,7 @@ class AdminAuthTests(unittest.TestCase):
                 os.environ,
                 {
                     "ADMIN_PUBLIC_URL": "http://localhost:18082",
+                    "NEPHOS_PUBLIC_ORIGIN": "https://photos.example.ts.net",
                     "ADMIN_IDENTITY_PUBLIC_URL": "http://localhost:18081",
                     "IDENTITY_URL": "http://keycloak:8080",
                     "LIBRARY_ADMIN_URL": "http://library-admin:8080",
@@ -143,13 +145,14 @@ class AdminAuthTests(unittest.TestCase):
             "inviteId": invite,
             "status": "active",
             "expiresAt": "2026-11-01T15:30:00Z",
+            "qr": {"enrollment": "never-return-this"},
         }
         path = f"/users/{subject}/invitations/{invite}/status"
         with patch.object(self.web, "call", return_value={"invitations": [pending]}) as dependency:
             response = self.get(path)
             self.assertEqual(response.status_code, 200)
             self.assertEqual(response.json["status"], "pending")
-            self.assertNotIn("secret", response.json)
+            self.assertEqual(set(response.json), {"id", "status", "expiresAt"})
             self.assertEqual(response.headers["Cache-Control"], "no-store")
             self.assertEqual(
                 dependency.call_args.args[0],
@@ -290,22 +293,90 @@ class AdminAuthTests(unittest.TestCase):
                 self.assertEqual(backend.call_args.args[1]["libraryName"], "Personal library")
                 self.assertEqual(backend.call_args.args[1]["id"], command)
 
-    def test_qr_issue_timeout_reuses_command_and_does_not_redisplay_secret(self):
+    def test_server_code_is_operator_only_and_contains_no_account_or_invitation_data(self):
+        self.seed(roles=[])
+        self.assertEqual(self.get("/users/server-qr").status_code, 403)
+        self.seed()
+        with (
+            patch.object(self.web.qrcode, "make", wraps=self.web.qrcode.make) as make,
+            patch.object(self.web, "identity_call") as identity,
+        ):
+            response = self.get("/users/server-qr")
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.headers["Cache-Control"], "no-store")
+            self.assertIn("Reusable server QR code", response.get_data(as_text=True))
+            self.assertEqual(
+                json.loads(make.call_args.args[0]), {"version": 2, "server": "https://photos.example.ts.net"}
+            )
+            identity.assert_not_called()
+        with patch.object(self.web, "MEDIA_ORIGIN", ""):
+            self.assertEqual(self.get("/users/server-qr").status_code, 503)
+
+    def test_registration_qr_uses_only_the_private_invitation_and_checks_its_origin(self):
+        self.seed()
+        subject = "00000000-0000-0000-0000-000000000001"
+        user = {"subject": subject, "login": "known", "displayName": "Known", "enabled": True}
+        pending = {
+            "inviteId": "00000000-0000-0000-0000-000000000002",
+            "status": "active",
+            "expiresAt": "2026-11-01T15:30:00Z",
+        }
+        server = "https://photos.example.ts.net"
+        enrollment = server + "/realms/nephos/login-actions/action-token?key=private.test.key&client_id=nephos-ios"
+        qr = {"version": 2, "server": server, "enrollment": enrollment}
+        devices = {"devices": [], "hasPasskey": False}
+        path = f"/users/{subject}/invitations/new"
+
+        def identity(path, data=None, method=None):
+            if method == "POST":
+                self.assertEqual(path, f"/users/{subject}/invitations")
+                self.assertIsNone(data)
+                return {**pending, "qr": qr}
+            return devices if path.endswith("/devices") else {"invitations": [pending]}
+
+        with (
+            patch.object(self.web, "library_call", return_value={"user": user, "libraries": [], "memberships": []}),
+            patch.object(self.web, "identity_call", side_effect=identity),
+            patch.object(self.web.qrcode, "make", wraps=self.web.qrcode.make) as make,
+        ):
+            page = self.get(f"/users/{subject}").get_data(as_text=True)
+            self.assertIn("Create registration QR code", page)
+            csrf = re.search(r'name="csrf" value="([^"]+)"', page)[1]
+
+            def issue():
+                return self.client.post(
+                    path, base_url=self.origin, headers={"Origin": self.origin}, data={"csrf": csrf}
+                )
+
+            response = issue()
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.headers["Cache-Control"], "no-store")
+            self.assertEqual(json.loads(make.call_args.args[0]), qr)
+            self.assertIn("Single-use QR code for passkey registration", response.get_data(as_text=True))
+            self.assertNotIn("private.test.key", response.get_data(as_text=True))
+            self.assertNotIn("private.test.key", str(self.records))
+            qr["enrollment"] = enrollment.replace(server, "https://elsewhere.example")
+            self.assertEqual(issue().status_code, 502)
+            make.assert_called_once()
+            devices["hasPasskey"] = True
+            registered = self.get(f"/users/{subject}").get_data(as_text=True)
+            self.assertNotIn("Create registration QR code", registered)
+            self.assertIn("Show reusable server QR code", registered)
+            user["enabled"] = False
+            self.assertEqual(issue().status_code, 409)
+
+    def test_qr_issue_timeout_requires_checking_the_account_not_replaying_the_request(self):
         self.seed()
         subject = "00000000-0000-0000-0000-000000000001"
         invite = "00000000-0000-0000-0000-000000000002"
         user = {"subject": subject, "login": "known", "displayName": "Known", "enabled": True}
         pending = {"inviteId": invite, "status": "active", "expiresAt": "2026-11-01T15:30:00Z"}
-        commands = []
 
         def identity(path, data=None, method=None):
-            if data:
-                commands.append(data["commandId"])
-                if len(commands) == 1:
-                    raise urllib.error.URLError("response lost")
-                return pending
+            if method == "POST":
+                raise urllib.error.URLError("response lost")
             if path.endswith("/devices"):
-                return {"devices": []}
+                return {"devices": [], "hasPasskey": False}
             return {"invitations": [pending]}
 
         with (
@@ -315,18 +386,12 @@ class AdminAuthTests(unittest.TestCase):
             path = f"/users/{subject}/invitations/new"
             page = self.get(path).get_data(as_text=True)
             csrf = re.search(r'name="csrf" value="([^"]+)"', page)[1]
-            command = re.findall(r'name="command" value="([^"]+)"', page)[-1]
-            values = {"csrf": csrf, "command": command}
-            failed = self.client.post(path, base_url=self.origin, headers={"Origin": self.origin}, data=values)
+            failed = self.client.post(path, base_url=self.origin, headers={"Origin": self.origin}, data={"csrf": csrf})
             self.assertEqual(failed.status_code, 503)
-            self.assertIn('value="' + command + '"', failed.get_data(as_text=True))
-            self.assertIn("Retry safely", failed.get_data(as_text=True))
-            replay = self.client.post(path, base_url=self.origin, headers={"Origin": self.origin}, data=values)
-            self.assertEqual(replay.status_code, 200)
-            self.assertEqual(commands, [command, command])
-            self.assertIn("code was not retained", replay.get_data(as_text=True))
-            self.assertIn("Cancel QR code", replay.get_data(as_text=True))
-            self.assertNotIn('<img class="qr"', replay.get_data(as_text=True))
+            self.assertIn("Check account", failed.get_data(as_text=True))
+            self.assertNotIn("Retry safely", failed.get_data(as_text=True))
+            self.assertIn("Cancel QR code", failed.get_data(as_text=True))
+            self.assertNotIn('<img class="qr"', failed.get_data(as_text=True))
 
     def test_terminal_qr_replay_does_not_offer_an_active_code_without_javascript(self):
         self.seed()
@@ -336,10 +401,10 @@ class AdminAuthTests(unittest.TestCase):
         expired = {"inviteId": invite, "status": "expired", "expiresAt": "2026-11-01T15:30:00Z"}
 
         def identity(path, data=None, method=None):
-            if data:
+            if method == "POST":
                 return expired
             if path.endswith("/devices"):
-                return {"devices": []}
+                return {"devices": [], "hasPasskey": False}
             return {"invitations": [expired]}
 
         with (
@@ -349,9 +414,8 @@ class AdminAuthTests(unittest.TestCase):
             path = f"/users/{subject}/invitations/new"
             page = self.get(path).get_data(as_text=True)
             csrf = re.search(r'name="csrf" value="([^"]+)"', page)[1]
-            command = re.findall(r'name="command" value="([^"]+)"', page)[-1]
             response = self.client.post(
-                path, base_url=self.origin, headers={"Origin": self.origin}, data={"csrf": csrf, "command": command}
+                path, base_url=self.origin, headers={"Origin": self.origin}, data={"csrf": csrf}
             )
             html = response.get_data(as_text=True)
             self.assertEqual(response.status_code, 200)
@@ -363,7 +427,7 @@ class AdminAuthTests(unittest.TestCase):
     def test_device_revoke_targets_selected_device_and_retries_unconfirmed_response(self):
         self.seed()
         subject = "00000000-0000-0000-0000-000000000001"
-        selected = "00000000-0000-0000-0000-000000000002"
+        selected = "OpaqueKeycloak_Session-2"
         other = "00000000-0000-0000-0000-000000000003"
         user = {"subject": subject, "login": "known", "displayName": "Known", "enabled": True}
         devices = [
@@ -380,7 +444,7 @@ class AdminAuthTests(unittest.TestCase):
                 devices[:] = [device for device in devices if device["id"] != selected]
                 return None
             if path.endswith("/devices"):
-                return {"devices": devices}
+                return {"devices": devices, "hasPasskey": True}
             return {"invitations": []}
 
         with (
@@ -553,10 +617,10 @@ class AdminAuthTests(unittest.TestCase):
         def identity(path, data=None, method=None):
             if method == "DELETE":
                 raise urllib.error.HTTPError(path, 409, "Conflict", {}, None)
-            if data:
+            if method == "POST":
                 return revoked
             if path.endswith("/devices"):
-                return {"devices": []}
+                return {"devices": [], "hasPasskey": False}
             return {"invitations": [revoked]}
 
         with (
@@ -566,13 +630,12 @@ class AdminAuthTests(unittest.TestCase):
             path = f"/users/{subject}/invitations/new"
             page = self.get(path).get_data(as_text=True)
             csrf = re.search(r'name="csrf" value="([^"]+)"', page)[1]
-            command = re.findall(r'name="command" value="([^"]+)"', page)[-1]
             response = self.client.post(
-                path, base_url=self.origin, headers={"Origin": self.origin}, data={"csrf": csrf, "command": command}
+                path, base_url=self.origin, headers={"Origin": self.origin}, data={"csrf": csrf}
             )
             html = response.get_data(as_text=True)
             self.assertEqual(response.status_code, 200)
-            self.assertIn("Revoked", html)
+            self.assertIn("No longer active", html)
             self.assertRegex(html, r'<form id="cancel-invitation"[^>]+hidden>')
             self.assertRegex(html, r'id="invitation-finished-actions"\s*><a[^>]+>Close</a>')
             self.assertNotIn('<img class="qr"', html)
@@ -602,7 +665,7 @@ class AdminAuthTests(unittest.TestCase):
             if path.endswith("/devices"):
                 if mode["value"] == "outage":
                     raise urllib.error.URLError("identity unavailable")
-                return {"devices": [device]}
+                return {"devices": [device], "hasPasskey": True}
             return {"invitations": []}
 
         with (

@@ -48,7 +48,8 @@
                 Credentials(
                     connection: destination.connection, subject: destination.subject, nonce: "fixture-nonce",
                     accessToken: "fixture-only-access", refreshToken: nil,
-                    expiresAt: Date(timeIntervalSince1970: 2_000_000_000)))
+                    expiresAt: Date(timeIntervalSince1970: 2_000_000_000), deviceKey: Data(),
+                    deviceThumbprint: "fixture"))
             value = vault
         }
         func vault() -> EnrollmentVault { value }

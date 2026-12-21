@@ -4,7 +4,7 @@
 
 https://localhost:8443 {
 	tls /etc/nephos/tls.crt /etc/nephos/tls.key
-	@identity_management path /realms/nephos/nephos-admin/users /realms/nephos/nephos-admin/users/* /realms/nephos/nephos-admin/identities /realms/nephos/nephos-admin/identities/* /realms/nephos/nephos-admin/pin-requests
+	@identity_management path /realms/nephos/nephos-admin /realms/nephos/nephos-admin/*
 	handle @identity_management {
 		respond "Not found" 404
 	}

@@ -3,8 +3,9 @@
 {% block content %}
 <div class="top"><div><h1>Users</h1><p class="muted">Accounts, library access and connected devices.</p></div>{% if data.total or search or access %}<a class="button primary" href="/users/new">Create user</a>{% endif %}</div>
 {% if data.total == 0 and not search and not access %}
-<section class="card empty"><h2>No users yet</h2><p class="muted">Create an account, then issue a QR code to connect a device. Self-registration is not available.</p><a class="button primary" href="/users/new">Create user</a></section>
+<section class="card empty"><h2>No users yet</h2><p class="muted">Create an account, then issue a one-use QR code to register the first passkey. Self-registration is not available.</p><a class="button primary" href="/users/new">Create user</a></section>
 {% else %}
+<p>Already have a passkey? <a href="/users/server-qr">Show reusable server QR code</a></p>
 <section class="card">
   <form class="toolbar" method="get">
     <label>Search<input name="search" value="{{ search }}" maxlength="100" placeholder="Name or username"></label>

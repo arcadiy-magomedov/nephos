@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Native QR/Keychain checks and optional real-service image enrollment (never injected tokens)."""
+"""Isolated native onboarding and Keychain checks, optionally with a trusted localhost passkey fixture."""
 
 import argparse
 import json
@@ -12,6 +12,40 @@ from pathlib import Path
 
 from onboarding_qualification import BUNDLE, IOS, project
 
+IMAGE_TEST = "OnboardingUITests/QREnrollmentUITests/testRealImageEnrollmentAndPKCE"
+PASSKEY_TEST = "OnboardingUITests/QREnrollmentUITests/testPasskeyFixture"
+
+
+def fixture_origin(value):
+    match = re.fullmatch(r"https://localhost:([1-9][0-9]{0,4})", value)
+    if not match or int(match[1]) > 65535:
+        raise argparse.ArgumentTypeError("Expected a canonical HTTPS localhost origin with a port.")
+    return value
+
+
+def configure_fixture(runfile, origin):
+    run = plistlib.loads(runfile.read_bytes())
+    targets = (
+        [target for configuration in run["TestConfigurations"] for target in configuration["TestTargets"]]
+        if "TestConfigurations" in run
+        else [target for target in run.values() if isinstance(target, dict) and "TestBundlePath" in target]
+    )
+    if len(targets) != 1:
+        raise RuntimeError("Expected one isolated UI test target.")
+    targets[0].setdefault("EnvironmentVariables", {})["NEPHOS_PASSKEY_FIXTURE"] = fixture_origin(origin)
+    runfile.write_bytes(plistlib.dumps(run))
+
+
+def stage_image(workspace, source):
+    # Only the temporary path reaches the isolated simulator app, never the payload or original filename.
+    image = workspace / "invitation.png"
+    shutil.copyfile(source, image)
+    image.chmod(0o600)
+    info = workspace / "Info.plist"
+    properties = plistlib.loads(info.read_bytes())
+    properties["QualificationImagePath"] = str(image)
+    info.write_bytes(plistlib.dumps(properties))
+
 
 def failure_summary(result_bundle):
     result = subprocess.run(
@@ -22,9 +56,13 @@ def failure_summary(result_bundle):
     )
     if result.returncode:
         print("QR qualification diagnostics unavailable.", flush=True)
-        return
+        return set()
+
+    passed = set()
 
     def visit(node):
+        if node.get("nodeType") == "Test Case" and node.get("result") == "Passed":
+            passed.add(node.get("nodeIdentifier", "").removesuffix("()"))
         if node.get("nodeType") == "Failure Message":
             message = node.get("name", "")
             location = re.search(r"QREnrollmentUITests\.swift:\d+", message)
@@ -42,11 +80,15 @@ def failure_summary(result_bundle):
             visit(node)
     except (ValueError, TypeError):
         print("QR qualification diagnostics could not be decoded.", flush=True)
+    return passed
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--simulator", required=True)
+    inputs = parser.add_mutually_exclusive_group()
+    inputs.add_argument("--qr-image", type=Path, help="Check an enrollment PNG without consuming the invitation.")
+    inputs.add_argument("--passkey-fixture", type=fixture_origin, help="HTTPS localhost Chromium fixture origin.")
     parser.add_argument("--only-testing", action="append", default=[], help="Run a specific XCTest identifier.")
     parser.add_argument(
         "--local-gallery",
@@ -56,12 +98,14 @@ def main():
             "use a disposable simulator."
         ),
     )
-    parser.add_argument(
-        "--qr-image", type=Path, help="Fresh real invitation PNG from the isolated HTTPS service fixture."
-    )
     args = parser.parse_args()
-    if args.qr_image and not args.qr_image.is_file():
-        parser.error("--qr-image must be an existing image file.")
+    if args.passkey_fixture and args.only_testing and PASSKEY_TEST not in args.only_testing:
+        args.only_testing.append(PASSKEY_TEST)
+    if args.qr_image:
+        if not args.qr_image.is_file() or args.qr_image.stat().st_size > 32 * 1024 * 1024:
+            parser.error("--qr-image requires a PNG up to 32 MiB.")
+        if args.only_testing and IMAGE_TEST not in args.only_testing:
+            args.only_testing.append(IMAGE_TEST)
     scratch = IOS / ".test-work"
     scratch.mkdir(exist_ok=True)
     logs = IOS / ".logs"
@@ -72,7 +116,10 @@ def main():
         if args.local_gallery:
             test_sources.append(IOS / "Qualification/LocalGalleryUITests.swift")
         destination = project(workspace, test_sources=test_sources)
-        result_bundle = logs / (workspace.name + ".xcresult")
+        if args.qr_image:
+            stage_image(workspace, args.qr_image)
+        private = bool(args.qr_image or args.passkey_fixture)
+        result_bundle = (workspace if private else logs) / (workspace.name + ".xcresult")
         common = [
             "xcodebuild",
             "-quiet",
@@ -102,17 +149,8 @@ def main():
                 check=True,
             )
             runfile = next((workspace / "DerivedData/Build/Products").glob("*.xctestrun"))
-            run = plistlib.loads(runfile.read_bytes())
-            targets = (
-                [target for configuration in run["TestConfigurations"] for target in configuration["TestTargets"]]
-                if "TestConfigurations" in run
-                else [target for target in run.values() if isinstance(target, dict) and "TestBundlePath" in target]
-            )
-            for target in targets:
-                target.setdefault("EnvironmentVariables", {})["NEPHOS_QR_IMAGE"] = (
-                    str(args.qr_image.resolve()) if args.qr_image else ""
-                )
-            runfile.write_bytes(plistlib.dumps(run))
+            if args.passkey_fixture:
+                configure_fixture(runfile, args.passkey_fixture)
             subprocess.run(
                 [
                     "xcodebuild",
@@ -126,16 +164,24 @@ def main():
                     "NO",
                     "-resultBundlePath",
                     str(result_bundle),
+                    *([] if args.qr_image else ["-skip-testing:" + IMAGE_TEST]),
+                    *([] if args.passkey_fixture else ["-skip-testing:" + PASSKEY_TEST]),
                     *["-only-testing:" + identifier for identifier in args.only_testing],
                 ],
+                capture_output=private,
                 check=True,
             )
         finally:
-            if args.qr_image and result_bundle.exists():
-                failure_summary(result_bundle)
-                shutil.rmtree(result_bundle)
-            subprocess.run(["xcrun", "simctl", "uninstall", args.simulator, BUNDLE], check=False)
-            subprocess.run(["xcrun", "simctl", "uninstall", args.simulator, BUNDLE + ".uitests.xctrunner"], check=False)
+            passed = failure_summary(result_bundle) if result_bundle.exists() else set()
+            for bundle in (BUNDLE, BUNDLE + ".uitests.xctrunner"):
+                subprocess.run(
+                    ["xcrun", "simctl", "uninstall", args.simulator, bundle], capture_output=True, check=False
+                )
+        if private:
+            required = PASSKEY_TEST if args.passkey_fixture else IMAGE_TEST
+            if required.split("/", 1)[1] not in passed:
+                raise SystemExit("The requested native fixture test did not pass.")
+            print("Native fixture test passed.", flush=True)
 
 
 if __name__ == "__main__":

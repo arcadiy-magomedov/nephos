@@ -1,131 +1,92 @@
+import CryptoKit
 import Foundation
 
-private struct EnrollmentConfiguration: Decodable, Sendable {
-    let version: Int
-    let origin: String
-    let issuer: String
-    let clientId: String
-    let grantType: String
-    let persistentLogin: PersistentLoginConfiguration?
+struct AuthorizationRequest: Sendable {
+    static let redirect = "nephos://oauth/callback"
+    let state = random()
+    let nonce = random()
+    private let verifier = random()
 
-    enum CodingKeys: String, CodingKey {
-        case version = "v"
-        case origin, issuer, clientId, grantType, persistentLogin
+    private static func random() -> String {
+        let key = SymmetricKey(size: .bits256)
+        return key.withUnsafeBytes { Hashing.base64URL(Data($0)) }
     }
 
+    func url(endpoint: URL) throws -> URL {
+        var parts = URLComponents(url: endpoint, resolvingAgainstBaseURL: false)
+        let challenge = Hashing.base64URL(Data(SHA256.hash(data: Data(verifier.utf8))))
+        parts?.queryItems = [
+            URLQueryItem(name: "client_id", value: "nephos-ios"),
+            URLQueryItem(name: "redirect_uri", value: Self.redirect),
+            URLQueryItem(name: "response_type", value: "code"),
+            URLQueryItem(name: "scope", value: "openid offline_access"),
+            URLQueryItem(name: "state", value: state),
+            URLQueryItem(name: "nonce", value: nonce),
+            URLQueryItem(name: "code_challenge_method", value: "S256"),
+            URLQueryItem(name: "code_challenge", value: challenge),
+        ]
+        guard let url = parts?.url else { throw QREnrollmentError.invalidQR }
+        return url
+    }
+
+    func fields(callback: URL, issuer: String) throws -> [String: String] {
+        guard callback.absoluteString.hasPrefix(Self.redirect + "?"),
+            let parts = URLComponents(url: callback, resolvingAgainstBaseURL: false), parts.fragment == nil,
+            let items = parts.queryItems, Set(items.map(\.name)).count == items.count,
+            !items.contains(where: { $0.name == "error" }),
+            items.contains(URLQueryItem(name: "state", value: state)),
+            items.allSatisfy({ $0.name != "iss" || $0.value == issuer }),
+            let code = items.first(where: { $0.name == "code" })?.value, !code.isEmpty
+        else { throw QREnrollmentError.invalidCallback }
+        return [
+            "client_id": "nephos-ios", "grant_type": "authorization_code", "redirect_uri": Self.redirect,
+            "code": code, "code_verifier": verifier,
+        ]
+    }
 }
 
 enum QREnrollmentClient {
-    static let grant = "urn:nephos:params:oauth:grant-type:qr"
-    private struct Challenge: Decodable, Sendable {
-        let challengeId: String
-        let challenge: String
-        let expiresIn: Int
-    }
-    private struct ChallengeRequest: Encodable {
-        let inviteId: String
-        let requestId: String
-        let clientId: String
-        let publicKey: String
-    }
+    typealias Browser = @MainActor @Sendable (URL) async throws -> URL
 
-    static func connection(for qr: EnrollmentQR) async throws -> Connection {
-        try qr.validate()
-        let origin = try URLPolicy.validate(qr.origin)
-        let config = try await HTTP.json(
-            ServerConfig.self, HTTP.request(origin.appendingPathComponent("v1/config")))
-        guard !config.serverId.isEmpty, config.clientId == "nephos-ios"
-        else { throw ClientError.invalid("The server advertised an unsupported authentication contract.") }
-        let issuer = try URLPolicy.validate(config.issuer)
-        guard URLPolicy.sameOrigin(origin, issuer), issuer.absoluteString == config.issuer else {
-            throw ClientError.invalid("The sign-in issuer is outside the QR's trusted HTTPS origin.")
-        }
-        var connection = Connection(baseURL: origin, config: config, allowDevelopmentHTTP: false)
-        _ = try await AuthSession.discovery(connection)
-        let enrollment = try await HTTP.json(
-            EnrollmentConfiguration.self, HTTP.request(issuer.appendingPathComponent("nephos-admin/enrollment/config")))
-        guard enrollment.version == 1, enrollment.origin == qr.origin,
-            enrollment.issuer == config.issuer, enrollment.clientId == config.clientId,
-            enrollment.grantType == grant
-        else { throw ClientError.invalid("The server's QR enrollment configuration does not match this code.") }
-        guard enrollment.persistentLogin?.supportsDPoP == true else {
-            throw ClientError.invalid("This server has not enabled device-bound sign-in. Contact your administrator.")
-        }
-        connection.persistentLogin = enrollment.persistentLogin
-        try Task.checkCancellation()
-        return connection
-    }
-
-    static func exchange(_ pending: PendingEnrollment) async throws -> Credentials {
-        let discovery = try await AuthSession.discovery(pending.connection)
-        let requestID = pending.requestID.uuidString.lowercased()
-        let publicKey = Hashing.base64URL(try pending.publicKey)
-        let challengeRequest = ChallengeRequest(
-            inviteId: pending.qr.inviteId, requestId: requestID,
-            clientId: pending.connection.config.clientId, publicKey: publicKey)
-        let issuer = try URLPolicy.validate(pending.connection.config.issuer)
-        let challenge: Challenge = try JSONDecoder().decode(
-            Challenge.self,
-            from: await response(
-                HTTP.request(
-                    issuer.appendingPathComponent("nephos-admin/enrollment/challenge"), method: "POST",
-                    body: try JSONEncoder().encode(challengeRequest))))
-        guard (1...60).contains(challenge.expiresIn) else { throw QREnrollmentError.invalidChallenge }
-        let signature = try pending.signature(challenge: challenge.challenge, challengeID: challenge.challengeId)
-        try Task.checkCancellation()
-        let fields = [
-            "grant_type": grant, "client_id": pending.connection.config.clientId,
-            "invite_id": pending.qr.inviteId, "invite_secret": pending.qr.secret,
-            "request_id": requestID, "public_key": publicKey,
-            "challenge_id": challenge.challengeId, "signature": signature,
-            "device_name": pending.deviceName,
-            "nonce": pending.nonce, "scope": "openid offline_access",
-        ]
-        let key: DPoPKey? =
-            pending.connection.persistentLogin?.supportsDPoP == true
-            ? DPoPKey(signingKey: DeviceSigningKey(persisted: pending.privateKey)) : nil
-        let (data, http) = try await OAuthTransport.post(discovery.tokenEndpoint, fields: fields, key: key)
-        try check(data, response: http)
-        let tokens = try OAuthResponse.tokens(data, status: http.statusCode)
-        guard let idToken = tokens.idToken, let refresh = tokens.refreshToken, !refresh.isEmpty
-        else { throw ClientError.invalid("The sign-in service omitted a persistent OIDC session.") }
-        let subject = try await JWTVerifier.verify(
-            idToken, discovery: discovery, clientID: pending.connection.config.clientId,
-            purpose: .authorization(nonce: pending.nonce))
-        try await JWTVerifier.verifyAccess(
-            tokens.accessToken, discovery: discovery, clientID: pending.connection.config.clientId,
-            subject: subject)
-        let thumbprint = try key?.thumbprint
-        if let thumbprint {
-            try RefreshTokenClaims.validateResponseCredential(
-                refresh, issuer: discovery.issuer, clientID: pending.connection.config.clientId,
-                subject: subject, thumbprint: thumbprint)
-        }
-        try Task.checkCancellation()
-        return Credentials(
-            connection: pending.connection, subject: subject, nonce: pending.nonce,
-            accessToken: tokens.accessToken, refreshToken: refresh,
-            expiresAt: Date().addingTimeInterval(tokens.expiresIn), dpopKeyThumbprint: thumbprint)
-    }
-
-    private static func response(_ request: URLRequest) async throws -> Data {
-        let (data, response) = try await HTTP.response(request, maximum: 128 * 1024)
-        try check(data, response: response)
-        return data
-    }
-
-    private static func check(_ data: Data, response: URLResponse) throws {
-        if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-            if let fields = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                for field in ["error_description", "error"] {
-                    if let code = fields[field] as? String, let error = QREnrollmentError.provider(code) {
-                        throw error
-                    }
-                }
+    static func authorize(_ qr: EnrollmentQR, discovery: OIDCDiscovery, browser: Browser) async throws
+        -> (AuthorizationRequest, [String: String])
+    {
+        if let link = qr.enrollment {
+            let completion = try await browser(link)
+            guard completion.absoluteString == "nephos://oauth/enrolled" else {
+                throw QREnrollmentError.invalidCallback
             }
-            if http.statusCode == 503 { throw QREnrollmentError.unavailable }
-            if http.statusCode == 429 { throw QREnrollmentError.rateLimited }
         }
-        try HTTP.check(response)
+        try Task.checkCancellation()
+        let request = AuthorizationRequest()
+        let callback = try await browser(request.url(endpoint: discovery.authorizationEndpoint))
+        try Task.checkCancellation()
+        return (request, try request.fields(callback: callback, issuer: discovery.issuer))
+    }
+
+    static func signIn(_ qr: EnrollmentQR, browser: Browser) async throws -> Credentials {
+        let config = try await HTTP.json(
+            ServerConfig.self, HTTP.request(qr.server.appendingPathComponent("v1/config")))
+        let connection = Connection(baseURL: qr.server, config: config, allowDevelopmentHTTP: false)
+        let discovery = try await AuthSession.discovery(connection)
+        let (request, fields) = try await authorize(qr, discovery: discovery, browser: browser)
+        let key = DPoPKey(signingKey: try DeviceSigningKey.generate())
+        let (data, response) = try await OAuthTransport.post(discovery.tokenEndpoint, fields: fields, key: key)
+        guard response.statusCode == 200 else { throw QREnrollmentError.invalidCallback }
+        let tokens = try OAuthResponse.tokens(data, status: response.statusCode)
+        guard let idToken = tokens.idToken, let refresh = tokens.refreshToken else {
+            throw ClientError.invalid("The server did not issue a persistent OIDC session.")
+        }
+        let subject = try await JWTVerifier.verify(
+            idToken, discovery: discovery, clientID: config.clientId, purpose: .authorization(nonce: request.nonce))
+        try await JWTVerifier.verifyAccess(
+            tokens.accessToken, discovery: discovery, clientID: config.clientId, subject: subject)
+        let thumbprint = try key.thumbprint
+        try RefreshTokenClaims.validateResponseCredential(
+            refresh, issuer: discovery.issuer, clientID: config.clientId, subject: subject, thumbprint: thumbprint)
+        return Credentials(
+            connection: connection, subject: subject, nonce: request.nonce, accessToken: tokens.accessToken,
+            refreshToken: refresh, expiresAt: Date().addingTimeInterval(tokens.expiresIn),
+            deviceKey: key.signingKey.persisted, deviceThumbprint: thumbprint)
     }
 }

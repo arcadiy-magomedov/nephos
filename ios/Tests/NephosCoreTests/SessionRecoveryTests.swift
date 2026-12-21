@@ -104,7 +104,7 @@ final class SessionRecoveryTests: XCTestCase {
                     clientId: "nephos-ios", maxUploadBytes: nil, chunkSize: nil),
                 allowDevelopmentHTTP: false),
             subject: "test-account", nonce: "test-nonce", accessToken: "access",
-            refreshToken: "offline-refresh", expiresAt: .distantFuture)
+            refreshToken: "offline-refresh", expiresAt: .distantFuture, deviceKey: Data(), deviceThumbprint: "fixture")
         let store = RecoverySessionStorage(saved)
         let flag = RecoveryFlag()
         let model = SignInModel(
@@ -114,7 +114,6 @@ final class SessionRecoveryTests: XCTestCase {
             })
         await model.restore()
         XCTAssertEqual(model.screen, .signedIn)
-        XCTAssertFalse(model.hasUnfinishedEnrollment)
         XCTAssertTrue(model.accessDenied)
 
         flag.forbidden = false
@@ -125,7 +124,6 @@ final class SessionRecoveryTests: XCTestCase {
 
         await model.handleExternalSignOut()
         XCTAssertEqual(model.screen, .welcome)
-        XCTAssertFalse(model.hasUnfinishedEnrollment)
         XCTAssertNil(try store.vault().current)
     }
 }
