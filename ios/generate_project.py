@@ -162,7 +162,8 @@ def generate():
         "CFBundleShortVersionString": "$(MARKETING_VERSION)",
         "CFBundleVersion": "$(CURRENT_PROJECT_VERSION)",
         "LSRequiresIPhoneOS": True,
-        "NSCameraUsageDescription": "Scan your administrator's single-use Nephos sign-in QR code.",
+        "CFBundleURLTypes": [{"CFBundleURLName": "app.nephos.ios.oauth", "CFBundleURLSchemes": ["nephos"]}],
+        "NSCameraUsageDescription": "Scan a Nephos QR code to set up or use your passkey.",
         "NSLocalNetworkUsageDescription": "Connect to the Nephos server in your administrator's QR code.",
         "NSPhotoLibraryUsageDescription": (
             "Browse, share, and back up your photos and videos to your Nephos server. "

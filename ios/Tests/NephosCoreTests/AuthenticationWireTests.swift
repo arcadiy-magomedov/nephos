@@ -10,6 +10,7 @@ struct AuthenticationWireTests {
             """
             {
                 "issuer": "https://identity.example.test",
+                "authorization_endpoint": "https://identity.example.test/auth",
                 "token_endpoint": "https://identity.example.test/token",
                 "jwks_uri": "https://identity.example.test/keys",
                 "revocation_endpoint": "https://identity.example.test/revoke"

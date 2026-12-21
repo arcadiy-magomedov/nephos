@@ -99,11 +99,11 @@ jobs:
           distribution: temurin
           java-version: "21"
       - name: Build and test the pinned identity provider
-        run: mvn -B -q -f deploy/keycloak/pin-provider/pom.xml clean verify
+        run: mvn -B -q -f deploy/keycloak/admin-provider/pom.xml clean verify
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f  # v6
         with:
           name: qr-provider
-          path: deploy/keycloak/pin-provider/target/nephos-keycloak-pin-provider.jar
+          path: deploy/keycloak/admin-provider/target/nephos-keycloak-admin-provider.jar
           if-no-files-found: error
           retention-days: 2
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f  # v6
@@ -186,9 +186,6 @@ jobs:
       - run: python3 scripts/operations-smoke.py
       - run: python3 scripts/edge-smoke.py
       - run: python3 scripts/identity-production-smoke.py
-      - run: >-
-          python3 scripts/qr-identity-qualification.py --image nephos-keycloak:26.8.1
-          --postgres-image postgres:18-alpine@sha256:898c60cb390d1085bc97bdd6a1ae968757421df394b071848b52b1c09c89d6a5
       - run: python3 scripts/low-storage-smoke.py
       - run: python3 scripts/restore-smoke.py
       - name: Failure diagnostics
@@ -316,10 +313,12 @@ jobs:
           } >> "$GITHUB_PATH"
           python3 -m venv artifacts/native-qr-input/venv
           artifacts/native-qr-input/venv/bin/pip install \
-            -r scripts/native-qr-ci-requirements.txt -r scripts/qr-identity-requirements.txt
+            -r scripts/native-qr-ci-requirements.txt -r scripts/qr-identity-requirements.txt -r scripts/browser-requirements.txt
+          artifacts/native-qr-input/venv/bin/python -m playwright install chromium --only-shell
           curl --fail --silent --show-error --location --retry 3 \
             https://github.com/keycloak/keycloak/releases/download/26.8.1/keycloak-26.8.1.tar.gz \
             --output artifacts/native-qr-input/keycloak.tar.gz
+          echo '4e2740b181faa2ea623a1c2ecf00855935311e546046e2f857615a47ed24cbe8  artifacts/native-qr-input/keycloak.tar.gz' | shasum -a 256 --check
           tar -xzf artifacts/native-qr-input/keycloak.tar.gz -C artifacts/native-qr-input
       - name: Create disposable simulator
         run: |
@@ -333,14 +332,10 @@ jobs:
           xcrun simctl bootstatus "$simulator" -b
       - name: Qualify actual native QR and persistent session
         run: |
-          artifacts/native-qr-input/venv/bin/python scripts/dpop-identity-qualification.py \
-            --check-lifetime-blockers \
-            --keycloak-dist artifacts/native-qr-input/keycloak-26.8.1 \
-            --provider-jar artifacts/native-qr-input/nephos-keycloak-pin-provider.jar
           artifacts/native-qr-input/venv/bin/python scripts/native-qr-ci.py \
             --simulator "$QR_SIMULATOR" \
             --keycloak-dist artifacts/native-qr-input/keycloak-26.8.1 \
-            --provider-jar artifacts/native-qr-input/nephos-keycloak-pin-provider.jar
+            --provider-jar artifacts/native-qr-input/nephos-keycloak-admin-provider.jar
       - name: Remove disposable native fixture
         if: always()
         run: |

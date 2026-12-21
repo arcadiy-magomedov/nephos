@@ -380,32 +380,11 @@ and deployment configuration, not application contracts.
 
 ### 3.8 R08 - Bootstrap and persistent OIDC device sessions
 
-The approved mobile bootstrap is the administrator-issued, single-use QR flow
-specified in [QR enrollment](qr-enrollment.md). It establishes
-a device session; the QR is not required again for normal renewal. The PIN
-contract below remains backend compatibility behavior, not an additional
-sign-in screen in the rebuilt iOS app.
-
-Keycloak owns users, session state, and all OIDC token issuance. Only an
-administrator can create users. The first login on a device initially asks only
-for email, validates its format, and publicly requests a PIN for a known enabled
-user. Only the expiry is returned to the client. The generated eight-digit PIN
-is shown in the private console and conveyed manually to the verified recipient;
-no self-registration, emailed credential, or password fallback is provided.
-
-The PIN expires after 30 minutes and is single-use. Public repeat requests are
-rate-limited by IP/email and preserve an active pending PIN; explicit manual
-issuance replaces it. Store a keyed HMAC verifier and expiry in the single-use
-record; requested PINs also carry account-bound AES-GCM ciphertext for the
-service-key-protected private console list. Consumption, revocation, expiry,
-disablement and replacement remove pending visibility. Request errors distinguish
-invalid input (400), unavailable user (404), cooldown (429) and outage (503).
-Grant failures remain generic for unknown accounts and invalid/expired PINs;
-limit grant attempts per account and never log the PIN. A successful exchange through
-the `urn:nephos:params:oauth:grant-type:login-pin` extension grant creates a
-normal Keycloak device session and returns OIDC access, ID and offline refresh
-tokens. The PIN is a direct bootstrap login credential; it is not only an
-enrollment authorization and is not retained by the client.
+Only a private administrator can provision a known account. The first QR
+opens Keycloak's short-lived, account-bound passkey registration action.
+A reusable QR carries only the server origin. Neither directly issues tokens.
+Both sign-in paths use system-browser WebAuthn and standard OIDC authorization
+code with S256 PKCE. See [passkey enrollment](qr-enrollment.md).
 
 #### Persistent-login requirements
 
@@ -419,8 +398,8 @@ not a claim that the current implementation meets every security property.
   (currently five minutes). Ordinary access-token expiry, app/OS updates, process
   termination, reboot, suspension, and offline periods shorter than the idle
   window must not require another QR code while credentials and server authority
-  remain valid. After 180 days without successful renewal, administrator-issued
-  QR enrollment is required again. Background execution is opportunistic and
+  remain valid. After 180 days without successful renewal, a new passkey
+  sign-in is required. Background execution is opportunistic and
   must not be treated as a guaranteed keepalive.
 - **Outage behavior:** Network, TLS, discovery, rate-limit, temporary server,
   configuration, and temporarily locked secure-storage failures retain the
@@ -428,7 +407,7 @@ not a claim that the current implementation meets every security property.
   restoration or interpret unavailable authorization checks as permission.
 - **Renewal protection:** Possession of a copied refresh token alone must not
   authorize renewal from another device. Sender-constrained renewal is required;
-  DPoP is the recommended implementation candidate described below. An
+  DPoP is the implementation described below. An
   indefinitely reusable, unbound bearer refresh token does not meet this target.
 - **Crash-safe renewal:** Concurrent callers share a serialized renewal operation.
   Save replacement credentials atomically and fence late responses after
@@ -459,51 +438,12 @@ not a claim that the current implementation meets every security property.
 
 #### DPoP implementation boundary
 
-OAuth DPoP (RFC 9449) binds renewal credentials to a client-held asymmetric key
-and requires a fresh, request-specific signed proof. It is not token encryption,
-user identification, device attestation, or a substitute for TLS, session
-revocation, or media authorization. Code able to use the device's private key
-remains within the compromise boundary.
-
-Keycloak **26.8.1** supports DPoP by default, including public-client refresh-token
-binding and the `dpop-bind-enforcer` policy's refresh-token-only mode.
-The recommended first implementation is **DPoP-bound refresh credentials with
-short-lived bearer access tokens**, retaining the existing resource APIs and
-live introspection. This protects renewal, not a stolen access token during its
-remaining valid lifetime. Full access-token DPoP is a separate scope decision:
-every resource boundary must then validate proofs and prohibit bearer downgrade.
-
-Server-side refresh-only binding has a real-Keycloak-qualified
-implementation using the existing QR enrollment key for a separate DPoP JWT.
-The native client implements the same contract, including Simulator-qualified
-enrollment/refresh response-loss recovery and remote revocation. Physical-device
-Secure Enclave qualification remains outstanding.
-Resource-side DPoP validation is not implemented or required for this mode.
-New QR enrollments require DPoP by default. Existing-realm bootstrap merges the
-named profile/policy without deleting unrelated policies or rebinding legacy
-credentials. Real-service qualification covers upgrades, cross-replica replay
-rejection and renewal, and the finite session policy. The checked-in
-realm sets a 180-day inactivity timeout and disables the absolute
-offline-session maximum. Devices without a successful refresh for 180 days must
-enroll again; background execution is not guaranteed. Bounded loss/restart tests
-do not establish physical-device Secure Enclave acceptance or qualify a live deployment.
-Do not enforce strict single-use refresh rotation merely to approximate this
-design: it fails the lost-response requirement unless a qualified recovery
-mechanism also exists.
-Any required-binding rollout must define a safe migration for existing bearer
-sessions before enforcement; a stolen bearer token alone must not authorize
-rebinding to an attacker's key. Unexpected migration-driven mass logout is not
-an acceptable ordinary upgrade.
-
-The version-pinned integration findings and implementation gates are recorded
-in [QR enrollment: DPoP feasibility](qr-enrollment.md#persistent-login-and-dpop-feasibility).
-
-Face ID/Touch ID may later protect local access to credentials, but biometrics
-remain on-device and are not an authentication factor verified by this backend.
-WebAuthn/passkeys and associated-domain setup are deferred alternatives, not
-prerequisites for this bootstrap/OIDC contract. Keycloak 26.8.1 internal grant and
-admin-resource SPIs are version-pinned; upgrades require rebuilding and running
-the isolated production-mode identity qualification.
+The mobile client sends a fresh DPoP proof on authorization-code exchange,
+refresh and revocation. Keycloak's stock binding executor is scoped to this
+client's token operations. Access tokens remain short-lived bearer tokens;
+renewal credentials require the device key and do not follow a synced passkey.
+After the breaking cutover no PIN, direct QR grant or legacy session remains
+usable. See [persistent sessions](qr-enrollment.md#persistent-sessions).
 
 ### 3.9 R09 - Administrator-provisioned users
 
@@ -515,9 +455,9 @@ backend provisions the identity through a narrowly scoped identity-provider
 management API and coordinates application membership with a retryable,
 auditable workflow.
 
-PIN issuance and authentication must bind to that provisioned user. Authentication
+Passkey registration and authentication must bind to that provisioned user. Authentication
 succeeds only for enabled identities; application access also requires enabled
-membership. Reissuing a PIN or revoking a device must not create an alternate
+membership. Replacing a registration invitation or revoking a device must not create an alternate
 public registration path.
 
 Provisioning is an idempotent state machine. Until identity, membership, and

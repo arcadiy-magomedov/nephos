@@ -93,9 +93,7 @@ services:
       KC_HOSTNAME: http://localhost:18081
       KC_HOSTNAME_BACKCHANNEL_DYNAMIC: "true"
       IDENTITY_ADMIN_SERVICE_KEY: ${IDENTITY_ADMIN_SERVICE_KEY:?Run scripts/upgrade-dev-env.py}
-      NEPHOS_PIN_PEPPER: ${NEPHOS_PIN_PEPPER:?Run scripts/upgrade-dev-env.py}
       NEPHOS_PUBLIC_ORIGIN: ${NEPHOS_PUBLIC_ORIGIN:-}
-      NEPHOS_QR_DELIVERY_KEY: ${NEPHOS_QR_DELIVERY_KEY:?Run scripts/upgrade-dev-env.py}
       KC_BOOTSTRAP_ADMIN_USERNAME: admin
       KC_BOOTSTRAP_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:?Required}
       KC_HEALTH_ENABLED: "true"
@@ -245,6 +243,7 @@ services:
       ADMIN_OIDC_CLIENT_SECRET: ${ADMIN_OIDC_CLIENT_SECRET:?Run scripts/upgrade-dev-env.py}
       ADMIN_SESSION_SECRET: ${ADMIN_SESSION_SECRET:?Run scripts/upgrade-dev-env.py}
       ADMIN_SESSION_STORE_PASSWORD: ${ADMIN_SESSION_STORE_PASSWORD:?Run scripts/upgrade-dev-env.py}
+      NEPHOS_PUBLIC_ORIGIN: ${NEPHOS_PUBLIC_ORIGIN:-}
       ADMIN_PUBLIC_URL: ${ADMIN_PUBLIC_URL:-http://localhost:18082}
       ADMIN_IDENTITY_PUBLIC_URL: ${ADMIN_IDENTITY_PUBLIC_URL:-http://localhost:18081}
       IDENTITY_URL: http://keycloak:8080

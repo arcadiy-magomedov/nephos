@@ -22,7 +22,7 @@ enum ClientError: LocalizedError {
         switch self {
         case .invalid(let reason): reason
         case .http(let code, let message): "Server returned \(code). \(message)"
-        case .signedOut: "This session is no longer valid. Ask your administrator for a new QR code."
+        case .signedOut: "This session is no longer valid. Scan your server QR code to sign in with a passkey."
         }
     }
 }
@@ -40,27 +40,10 @@ struct Connection: Codable, Equatable, Sendable {
     let config: ServerConfig
     // Retained only for decoding deployed vault records; HTTP is never permitted.
     let allowDevelopmentHTTP: Bool
-    var persistentLogin: PersistentLoginConfiguration?
 
     func hasSameIdentity(as other: Connection) -> Bool {
         baseURL == other.baseURL && config.serverId == other.config.serverId
             && config.issuer == other.config.issuer && config.clientId == other.config.clientId
-    }
-}
-
-struct PersistentLoginConfiguration: Codable, Equatable, Sendable {
-    let version: Int
-    let refreshBinding: String
-    let dpopAlgorithm: String
-    let dpopKey: String
-    let accessTokenType: String
-    let refreshReuse: String
-    let legacySessions: String
-
-    var supportsDPoP: Bool {
-        version == 1 && refreshBinding == "dpop" && dpopAlgorithm == "ES256"
-            && dpopKey == "enrollment" && accessTokenType == "Bearer"
-            && refreshReuse == "session-lifetime" && legacySessions == "unbound-no-rebind"
     }
 }
 

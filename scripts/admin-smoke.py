@@ -78,18 +78,18 @@ with smoke.AdminSession(base) as admin:
         )
         assert "Renamed &lt;user&gt;" in admin.request("/users/" + subject)
         assert "Renamed &lt;user&gt;" in admin.request("/users?search=" + urllib.parse.quote("Renamed"))
-        page = admin.request("/users/" + subject + "/invitations/new")
-        command = re.findall(r'name="command" value="([^"]+)"', page)[-1]
-        issued = submit(admin, "/users/" + subject + "/invitations/new", {"command": command})
+        server = admin.request("/users/server-qr")
+        assert "Reusable server QR code" in server and 'src="data:image/svg+xml;base64,' in server
+        issued = submit(admin, "/users/" + subject + "/invitations/new", {})
+        assert "Single-use QR code for passkey registration" in issued and "action-token?" not in issued
         assert 'src="data:image/svg+xml;base64,' in issued, "A real QR must be rendered."
         monitor = re.search(r'data-url="([^"]+)"', issued)[1]
         state = admin.request(monitor)
-        assert state["status"] == "pending" and "secret" not in state
+        assert state["status"] == "pending" and set(state) == {"id", "status", "expiresAt"}
         invite = state["id"]
-        replay = submit(admin, "/users/" + subject + "/invitations/new", {"command": command})
-        assert 'src="data:image/svg+xml;base64,' not in replay, "A repeated issuance must not reveal the secret again."
+        assert 'src="data:image/svg+xml;base64,' not in admin.request("/users/" + subject)
         submit(admin, "/users/" + subject + "/invitations/" + invite + "/cancel", {})
-        assert admin.request(monitor)["status"] == "cancelled"
+        assert admin.request(monitor)["status"] == "revoked"
         page = admin.request("/libraries/new")
         created = submit(
             admin,
@@ -126,7 +126,9 @@ with smoke.AdminSession(base) as admin:
             ),
         )
         assert not smoke.request(admin_url + "/users/" + subject, token=smoke.admin_token())["enabled"]
-        assert "The account is disabled" in admin.request("/users/" + subject)
+        disabled = admin.request("/users/" + subject)
+        assert "This account is disabled" in disabled and "Create registration QR code" not in disabled
+        submit(admin, "/users/" + subject + "/invitations/new", {}, expected=409)
         print(
             "PASS: persistent create/replay/profile/search, real QR issuance/cancel, "
             "library create/rename, overview/services and disable"

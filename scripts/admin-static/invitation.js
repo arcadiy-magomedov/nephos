@@ -11,15 +11,13 @@ if (monitor) {
   const description = document.getElementById("dialog-description");
   const labels = {
     pending: "Waiting for scan",
-    used: "Device connected",
-    consumed: "Device connected",
+    used: "Invitation used",
+    consumed: "Invitation used",
     expired: "Expired",
     cancelled: "Cancelled",
-    revoked: "Revoked",
+    revoked: "No longer active",
   };
-  let terminal = ["used", "consumed", "expired", "cancelled", "revoked"].includes(
-    monitor.dataset.status,
-  );
+  let terminal = monitor.dataset.status !== "pending";
   const showFinished = () => {
     const returnFocus = cancel.contains(document.activeElement);
     document.getElementById("qr-warning")?.remove();
@@ -65,8 +63,10 @@ if (monitor) {
         state.classList.add("status-warning");
         return;
       }
-      if (!response.ok) throw new Error("status unavailable");
-      const invitation = await response.json();
+      if (!response.ok && response.status !== 404)
+        throw new Error("status unavailable");
+      const invitation =
+        response.status === 404 ? { status: "revoked" } : await response.json();
       if (!Object.hasOwn(labels, invitation.status))
         throw new Error("invalid status");
       state.textContent = labels[invitation.status];

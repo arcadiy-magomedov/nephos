@@ -7,10 +7,28 @@ final class QREnrollmentUITests: XCTestCase {
         app.launchEnvironment = ["NEPHOS_UI_SCREEN": screen]
         return app
     }
-    func testNativeKeychainMigrationAtomicCommitAndRecovery() {
+    func testNativePasskeyBootstrapAndLegacySessionRemoval() {
         let app = app(screen: "qr-native-checks")
         app.launch()
         XCTAssertTrue(app.staticTexts["QR native checks passed"].waitForExistence(timeout: 30), app.debugDescription)
+    }
+    func testRealImageEnrollmentAndPKCE() {
+        let app = app(screen: "qr-image-contract")
+        app.launch()
+        XCTAssertTrue(
+            app.staticTexts["Enrollment image and PKCE passed"].waitForExistence(timeout: 30),
+            "QR_STAGE=image-contract")
+    }
+    func testPasskeyFixture() throws {
+        let origin = try XCTUnwrap(ProcessInfo.processInfo.environment["NEPHOS_PASSKEY_FIXTURE"])
+        let app = app(screen: "passkey-fixture")
+        app.launchEnvironment["NEPHOS_PASSKEY_FIXTURE"] = origin
+        app.launch()
+        let result = app.staticTexts.matching(
+            NSPredicate(format: "label == 'Passkey fixture passed' OR label BEGINSWITH 'QR_STAGE='")
+        ).firstMatch
+        guard result.waitForExistence(timeout: 240) else { return XCTFail("QR_STAGE=timeout") }
+        if result.label != "Passkey fixture passed" { XCTFail(result.label) }
     }
     func testPrimaryLoginHasCameraAndPhotosWithoutManualDiscoveryOrPIN() {
         let app = app(screen: "onboarding-flow")
@@ -26,49 +44,6 @@ final class QREnrollmentUITests: XCTestCase {
             app.descendants(matching: .any).matching(identifier: "onboarding.qrError").firstMatch
                 .waitForExistence(timeout: 10), app.debugDescription)
         XCTAssertTrue(app.buttons["onboarding.importQR"].waitForExistence(timeout: 10))
-    }
-    func testRealImageEnrollmentCrashLostResponseAndColdRestore() throws {
-        let image = ProcessInfo.processInfo.environment["NEPHOS_QR_IMAGE"] ?? ""
-        guard !image.isEmpty else {
-            throw XCTSkip("Run qr_qualification.py --qr-image against the real trusted HTTPS fixture.")
-        }
-        let app = app(screen: "qr-real-login")
-        app.launchEnvironment["NEPHOS_QR_IMAGE"] = image
-        app.launchEnvironment["NEPHOS_QR_PHASE"] = "prepare"
-        app.launch()
-        require(app.staticTexts["QR request persisted"], in: app, stage: "prepare", timeout: 60)
-        app.terminate()
-        app.launchEnvironment["NEPHOS_QR_PHASE"] = "discard-response"
-        app.launch()
-        require(app.staticTexts["QR response deliberately lost"], in: app, stage: "discard-response", timeout: 60)
-        app.terminate()
-        app.launchEnvironment["NEPHOS_QR_PHASE"] = "restore"
-        app.launch()
-        require(app.staticTexts["Library"], in: app, stage: "recover", timeout: 60)
-        XCTAssertFalse(app.buttons["Open library"].exists)
-        app.terminate()
-        app.launchEnvironment["NEPHOS_QR_PHASE"] = "discard-refresh-response"
-        app.launch()
-        require(
-            app.staticTexts["Refresh response deliberately lost"], in: app,
-            stage: "discard-refresh-response", timeout: 60)
-        app.terminate()
-        app.launchEnvironment["NEPHOS_QR_PHASE"] = "refresh"
-        app.launch()
-        let loginFlash = XCTNSPredicateExpectation(
-            predicate: NSPredicate(format: "exists == true"), object: app.buttons["onboarding.scanQR"])
-        loginFlash.isInverted = true
-        wait(for: [loginFlash], timeout: 2)
-        require(app.staticTexts["Library"], in: app, stage: "refresh-restore", timeout: 60)
-        XCTAssertFalse(app.buttons["onboarding.scanQR"].exists)
-        app.terminate()
-        app.launchEnvironment["NEPHOS_QR_PHASE"] = "revoke"
-        app.launch()
-        require(app.staticTexts["Remote revocation confirmed"], in: app, stage: "revoke", timeout: 60)
-        app.terminate()
-        app.launchEnvironment["NEPHOS_QR_PHASE"] = "reject-revoked"
-        app.launch()
-        require(app.staticTexts["Revoked session rejected"], in: app, stage: "reject-revoked", timeout: 60)
     }
     func testInvalidQRCanRetryAndImport() {
         let app = app(screen: "invalid-qr")
@@ -114,12 +89,5 @@ final class QREnrollmentUITests: XCTestCase {
             app.scrollViews.firstMatch.swipeUp()
         }
         XCTAssertTrue(picker.isHittable, app.debugDescription)
-    }
-    private func require(_ element: XCUIElement, in app: XCUIApplication, stage: String, timeout: TimeInterval) {
-        guard element.waitForExistence(timeout: timeout) else {
-            let error = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "QR_ERROR=")).firstMatch
-            XCTFail("QR_STAGE=\(stage) \(error.exists ? error.label : "QR_ERROR=no-safe-diagnostic")")
-            return
-        }
     }
 }

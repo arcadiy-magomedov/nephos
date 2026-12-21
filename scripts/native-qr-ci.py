@@ -2,9 +2,9 @@
 """Run native QR qualification against disposable, real loopback services (macOS only)."""
 
 import argparse
-import base64
 import contextlib
 import hashlib
+import io
 import json
 import os
 import secrets
@@ -20,6 +20,7 @@ import urllib.parse
 import urllib.request
 import uuid
 import zipfile
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 from service_diagnostics import print_service_diagnostics
@@ -50,7 +51,8 @@ class Fixture:
             "DOTNET_CLI_TELEMETRY_OPTOUT": "1",
         }
         self.pg_port, self.kc_port, self.api_port, self.edge_port = [free_port() for _ in range(4)]
-        self.origin = f"https://127.0.0.1:{self.edge_port}"
+        self.origin = f"https://localhost:{self.edge_port}"
+        self.browser_port = free_port()
         self.identity = f"http://127.0.0.1:{self.kc_port}"
         self.password = secrets.token_hex(32)
         self.service_key = secrets.token_hex(32)
@@ -142,9 +144,8 @@ class Fixture:
         try:
             with zipfile.ZipFile(self.args.provider_jar) as jar:
                 required = [
-                    "app/nephos/keycloak/QrGrant.class",
-                    "app/nephos/keycloak/EnrollmentResource.class",
-                    "app/nephos/keycloak/PersistentLoginPolicy.class",
+                    "app/nephos/keycloak/PasskeyInvitation.class",
+                    "app/nephos/keycloak/NephosAdminResource.class",
                 ]
                 if not all(name in jar.namelist() for name in required):
                     raise FixtureError("Provider artifact does not include the actual QR implementation.")
@@ -324,15 +325,25 @@ class Fixture:
 
     def configure_realm(self, realm):
         client = next(item for item in realm["clients"] if item["clientId"] == "nephos-ios")
-        if client.get("attributes", {}).get("nephos.qr.dpop.required") != "true":
-            raise FixtureError("The checked-in mobile realm must require DPoP for new QR sign-ins.")
+        if (
+            client.get("attributes", {}).get("pkce.code.challenge.method") != "S256"
+            or not client["standardFlowEnabled"]
+        ):
+            raise FixtureError("The mobile client must require authorization code with S256 PKCE.")
+        if not any(
+            executor["executor"] == "dpop-bind-enforcer"
+            and executor["configuration"]["allow-only-refresh-token-binding"]
+            for profile in realm.get("clientProfiles", {}).get("profiles", [])
+            for executor in profile["executors"]
+        ):
+            raise FixtureError("The checked-in realm must require DPoP on renewable credentials.")
         return realm
 
     def services(self):
         self.stage = "Keycloak production-mode startup"
         kc = self.work / "keycloak"
         shutil.copytree(self.args.keycloak_dist.resolve(), kc)
-        shutil.copy2(self.args.provider_jar, kc / "providers/nephos-keycloak-pin-provider.jar")
+        shutil.copy2(self.args.provider_jar, kc / "providers/nephos-keycloak-admin-provider.jar")
         imports = kc / "data/import"
         imports.mkdir(parents=True, exist_ok=True)
         realm = self.configure_realm(json.loads((ROOT / "deploy/keycloak/nephos-realm.json").read_text()))
@@ -365,9 +376,7 @@ class Fixture:
             "KC_HOSTNAME_BACKCHANNEL_DYNAMIC": "true",
             "KC_PROXY_HEADERS": "xforwarded",
             "IDENTITY_ADMIN_SERVICE_KEY": self.service_key,
-            "NEPHOS_PIN_PEPPER": secrets.token_hex(32),
             "NEPHOS_PUBLIC_ORIGIN": self.origin,
-            "NEPHOS_QR_DELIVERY_KEY": base64.b64encode(secrets.token_bytes(32)).decode(),
             "JAVA_OPTS_KC_HEAP": "-Xms128m -Xmx768m",
         }
         self.command([kc / "bin/kc.sh", "build", "--db=postgres"], env=kc_env, timeout=300)
@@ -383,6 +392,19 @@ class Fixture:
         # Dynamic backchannel URLs must stay private: no host trust bypass is permitted.
         if not discovery["jwks_uri"].startswith(self.identity + "/"):
             raise FixtureError("Keycloak private backchannel JWKS is not local HTTP.")
+        # Mirror the private bootstrap's optional profile fields on this standalone realm.
+        admin = self.request(
+            self.identity + "/realms/master/protocol/openid-connect/token",
+            {"grant_type": "password", "client_id": "admin-cli", "username": "fixture", "password": self.password},
+            form=True,
+        )
+        headers = {"Authorization": "Bearer " + admin["access_token"]}
+        profile_url = self.identity + "/admin/realms/nephos/users/profile"
+        profile = self.request(profile_url, headers=headers)
+        for attribute in profile["attributes"]:
+            if attribute["name"] in ("firstName", "lastName", "email"):
+                attribute.pop("required", None)
+        self.request(profile_url, profile, method="PUT", headers=headers)
         self.stage = "actual Library API startup"
         self.start(
             ["dotnet", ROOT / "src/Nephos.Library.Api/bin/Release/net10.0/Nephos.Library.Api.dll"],
@@ -418,7 +440,9 @@ class Fixture:
             "{\n admin off\n auto_https disable_redirects\n}\n"
             f"{self.origin} {{\n bind 127.0.0.1\n"
             f" tls {self.work / 'edge.pem'} {self.work / 'edge.key'}\n"
+            f" handle /fixture/* {{\n reverse_proxy 127.0.0.1:{self.browser_port}\n }}\n"
             f" handle /v1/* {{\n reverse_proxy 127.0.0.1:{self.api_port}\n }}\n"
+            ' handle /realms/nephos/nephos-admin/* {\n respond "Not found" 404\n }\n'
             f" handle /realms/nephos/* {{\n reverse_proxy 127.0.0.1:{self.kc_port}\n }}\n"
             f" handle /resources/* {{\n reverse_proxy 127.0.0.1:{self.kc_port}\n }}\n"
             ' handle {\n respond "Not found" 404\n }\n}\n'
@@ -442,11 +466,6 @@ class Fixture:
         public_discovery = self.request(self.origin + "/realms/nephos/.well-known/openid-configuration")
         if not public_discovery["jwks_uri"].startswith(self.origin + "/"):
             raise FixtureError("Public OIDC discovery does not advertise trusted HTTPS.")
-        enrollment = self.request(self.origin + "/realms/nephos/nephos-admin/enrollment/config")
-        if enrollment["origin"] != self.origin or enrollment["issuer"] != config_data["issuer"]:
-            raise FixtureError("Provider enrollment configuration disagrees with the real Library API.")
-        if enrollment.get("persistentLogin", {}).get("refreshBinding") != "dpop":
-            raise FixtureError("Disposable provider did not advertise required DPoP enrollment.")
 
     def invitation(self):
         self.stage = "real provider user provisioning"
@@ -482,44 +501,99 @@ class Fixture:
             user="library_owner",
         )
         self.stage = "real provider invitation creation"
-        invitation = self.request(
-            base + "/invitations", {"commandId": str(uuid.uuid4())}, headers=headers, expected=201
-        )
-        if set(invitation["qr"]) != {"v", "origin", "inviteId", "secret"}:
+        invitation = self.request(base + "/invitations", method="POST", headers=headers)
+        if set(invitation["qr"]) != {"version", "server", "enrollment"} or invitation["qr"]["server"] != self.origin:
             raise FixtureError("Provider did not return the canonical real invitation QR.")
+        return invitation["qr"]
+
+    def qualify(self):
         import qrcode
+        from passkey_fixture import authenticator, authorize, browser_args, register
+        from playwright.sync_api import sync_playwright
 
-        image = self.work / "invitation.png"
-        qrcode.make(json.dumps(invitation["qr"], separators=(",", ":"))).save(image)
-        self.invitation_base = base
-        return image
+        self.stage = "native QR, browser passkey and actual OIDC exchange"
+        fixture = self
 
-    def qualify(self, image):
-        self.stage = "native QR, real token exchange and gallery"
-        # The native harness prints only build/test diagnostics, never provider credentials.
+        # Only the system browser surface is substituted. Swift creates the PKCE request,
+        # validates the callback and exchanges the code directly against the real provider.
+        class Browser(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def reply(self, data, media_type):
+                self.send_response(200)
+                self.send_header("Content-Type", media_type)
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_GET(self):
+                if self.path != "/fixture/qr" or self.server.stage != "initial":
+                    return self.send_error(404)
+                qr = fixture.invitation()
+                self.server.link = qr["enrollment"]
+                self.server.stage = "registration"
+                image = io.BytesIO()
+                qrcode.make(json.dumps(qr, separators=(",", ":"))).save(image, format="PNG")
+                self.reply(image.getvalue(), "image/png")
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", 0))
+                if self.path != "/fixture/browser" or not 0 < length <= 8192:
+                    return self.send_error(400)
+                url = self.rfile.read(length).decode("utf-8")
+                if self.server.stage == "registration" and url == self.server.link:
+                    callback = register(self.server.page, url)
+                    self.server.stage = "authorization"
+                elif self.server.stage == "authorization" and url.startswith(
+                    fixture.origin + "/realms/nephos/protocol/openid-connect/auth?"
+                ):
+                    callback = authorize(self.server.page, url)
+                    self.server.stage = "complete"
+                else:
+                    return self.send_error(400)
+                self.reply(callback.encode(), "text/plain")
+
+        class Bridge(HTTPServer):
+            def handle_error(self, request, client_address):
+                raise FixtureError("Browser fixture failed during " + self.stage) from None
+
+        with Bridge(("127.0.0.1", self.browser_port), Browser) as bridge, sync_playwright() as runtime:
+            bridge.stage = "initial"
+            bridge.timeout = 1
+            browser = runtime.chromium.launch(args=browser_args(self.work / "edge.pem"))
+            bridge.page = browser.new_page()
+            authenticator(bridge.page)
+            self.run_mobile(bridge)
+            browser.close()
+            if bridge.stage != "complete":
+                raise FixtureError("Native client did not finish the browser and PKCE handoff.")
+
+    def run_mobile(self, bridge):
         child = subprocess.Popen(
             [
                 sys.executable,
                 str(ROOT / "ios/qr_qualification.py"),
                 "--simulator",
                 self.args.simulator,
-                "--qr-image",
-                str(image),
+                "--passkey-fixture",
+                self.origin,
+                "--only-testing",
+                "OnboardingUITests/QREnrollmentUITests/testPasskeyFixture",
             ],
             cwd=ROOT,
             env=self.env,
             start_new_session=True,
         )
         self.children.append(child)
-        code = child.wait(timeout=self.args.native_timeout)
-        if code:
-            invitations = self.request(
-                self.invitation_base + "/invitations",
-                headers={"X-Nephos-Identity-Service-Key": self.service_key},
-            )
-            statuses = sorted({item["status"] for item in invitations["invitations"]})
-            print("Real provider invitation status: " + ", ".join(statuses), file=sys.stderr)
-            raise FixtureError(f"Native qualification exited {code}.")
+        deadline = time.monotonic() + self.args.native_timeout
+        while child.poll() is None:
+            if time.monotonic() >= deadline:
+                raise FixtureError("Native qualification timed out.")
+            bridge.handle_request()
+        if child.returncode:
+            raise FixtureError(f"Native qualification exited {child.returncode}.")
 
     def close(self):
         for child in reversed(self.children):
@@ -553,7 +627,7 @@ class Fixture:
             print("Starting real Keycloak, Library API and trusted loopback HTTPS edge.", flush=True)
             self.services()
             print("Issuing private real invitation and running native qualification.", flush=True)
-            self.qualify(self.invitation())
+            self.qualify()
         except BaseException:
             self.diagnostics()
             raise

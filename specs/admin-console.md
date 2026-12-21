@@ -63,31 +63,13 @@ configuration. `compose.tls.yaml` sets it from `PUBLIC_HOST`; custom LAN/TLS
 overlays must set it explicitly. Plain HTTP development Compose is not a
 trusted mobile enrollment deployment.
 
-Run the existing environment upgrade helper to create missing secrets without
-rotating old credentials. `NEPHOS_QR_DELIVERY_KEY` is separate from operator
-sessions, service keys and the legacy PIN verifier; never put it in a QR.
-Include every currently used environment/Compose overlay during upgrades.
-
-The operator creates a known account, opens its detail and issues a QR.
-The QR contains a versioned HTTPS origin and a short-lived invitation credential,
-not an access/refresh token. It expires after ten minutes and connects one
-independently revocable device. It is shown only in the issuance response.
-Replaying the issuance command returns metadata without exposing the credential
-again; uncertain delivery requires cancellation before issuing a replacement.
-Invitations remain visible in the user detail, so an active code is not hidden.
-
-The iOS client scans with its camera or imports a local QR image. It validates
-the payload and server configuration, proves possession of its persisted device
-key, obtains normal Keycloak tokens and saves the session in Keychain.
-Lost exchange responses can be recovered only by the same bound key/request
-within the bounded delivery window and only while the original session remains
-valid. Revocation, cancellation and access-generation changes override recovery.
-Existing authenticated installations retain their sessions.
-
-Do not expose provider user-management/invitation-list endpoints through public
-ingress. The public edge permits enrollment challenge/config and normal OIDC
-routes but denies private provider management routes. No certificate bypass or
-manual server-discovery wizard is part of the QR flow.
+Issue a private five-minute registration QR only after verifying the account
+owner. A replacement invalidates the previous link. Once the passkey exists,
+use the reusable server QR for sign-in on any device with that passkey.
+Device sessions can be revoked independently; removing a session does not
+remove a synced credential. The system browser performs WebAuthn, then the app
+uses OIDC code + PKCE. See [passkey enrollment](qr-enrollment.md).
+The private administrative resource is not available through the media edge.
 
 ## Data, availability and recovery
 
@@ -102,9 +84,8 @@ availability failure.
 Additive database migrations preserve existing data. After QR cutover, reverting
 to older authentication binaries is not a supported rollback. Test and use
 forward repair or coordinated restore. Before accepting traffic after a restore,
-invalidate restored invitation/receipt state and rotate its delivery generation/
-key; do not restore operator sessions. Restarting the nonpersistent Valkey store
-signs operators out but does not remove media or media-user device sessions.
+revoke restored sessions and cancel unexpired passkey actions. Restarting
+nonpersistent Valkey signs operators out but does not revoke mobile sessions.
 
 ## Qualification and release gates
 

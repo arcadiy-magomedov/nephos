@@ -73,7 +73,7 @@ struct DPoPKey: Sendable {
 
 enum OAuthTransport {
     static func post(
-        _ endpoint: URL, fields: [String: String], key: DPoPKey? = nil, session: URLSession = HTTP.session
+        _ endpoint: URL, fields: [String: String], key: DPoPKey, session: URLSession = HTTP.session
     ) async throws -> (Data, HTTPURLResponse) {
         _ = try URLPolicy.validate(endpoint.absoluteString)
         let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
@@ -85,12 +85,12 @@ enum OAuthTransport {
             try Task.checkCancellation()
             var request = HTTP.request(
                 endpoint, method: "POST", body: Data(body.utf8), contentType: "application/x-www-form-urlencoded")
-            if let key { request.setValue(try key.proof(for: endpoint, nonce: nonce), forHTTPHeaderField: "DPoP") }
+            request.setValue(try key.proof(for: endpoint, nonce: nonce), forHTTPHeaderField: "DPoP")
             let (data, response) = try await HTTP.response(request, maximum: 128 * 1024, session: session)
             guard let http = response as? HTTPURLResponse else {
                 throw ClientError.invalid("Invalid identity-service response.")
             }
-            if key != nil, [400, 401].contains(http.statusCode),
+            if [400, 401].contains(http.statusCode),
                 let fields = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                 fields["error"] as? String == "use_dpop_nonce"
             {
@@ -109,6 +109,14 @@ enum OAuthTransport {
 }
 
 enum RefreshTokenClaims {
+    private static func decode(_ text: String) -> Data? {
+        let normalized = text.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+        guard let data = Data(base64Encoded: normalized + String(repeating: "=", count: (4 - text.count % 4) % 4)),
+            Hashing.base64URL(data) == text
+        else { return nil }
+        return data
+    }
+
     // Keycloak's HS512 renewal credential is opaque: HTTPS authenticates its receipt.
     // These are consistency checks, not signature verification or authorization.
     static func validateResponseCredential(
@@ -116,8 +124,8 @@ enum RefreshTokenClaims {
     ) throws {
         let parts = token.components(separatedBy: ".")
         guard token.utf8.count < 128 * 1024, parts.count == 3,
-            let headerData = EnrollmentQR.decode(parts[0]), let payloadData = EnrollmentQR.decode(parts[1]),
-            let signature = EnrollmentQR.decode(parts[2]), signature.count == 64,
+            let headerData = decode(parts[0]), let payloadData = decode(parts[1]),
+            let signature = decode(parts[2]), signature.count == 64,
             let header = try JSONSerialization.jsonObject(with: headerData) as? [String: Any],
             header["alg"] as? String == "HS512", header["crit"] == nil,
             let payload = try JSONSerialization.jsonObject(with: payloadData) as? [String: Any]
@@ -134,13 +142,17 @@ enum RefreshTokenClaims {
         guard claims["iss"] as? String == issuer, claims["sub"] as? String == subject,
             claims["azp"] as? String == clientID, claims["typ"] as? String == "Offline",
             let confirmation = claims["cnf"] as? [String: Any], confirmation["jkt"] as? String == thumbprint,
-            let expiry = claims["exp"] as? NSNumber, CFGetTypeID(expiry) != CFBooleanGetTypeID(),
-            expiry.doubleValue.isFinite, expiry.doubleValue > now.timeIntervalSince1970,
             let issued = claims["iat"] as? NSNumber, CFGetTypeID(issued) != CFBooleanGetTypeID(),
-            issued.doubleValue.isFinite, issued.doubleValue <= now.timeIntervalSince1970 + 30,
-            expiry.doubleValue > issued.doubleValue
+            issued.doubleValue.isFinite, issued.doubleValue <= now.timeIntervalSince1970 + 30
         else {
             throw ClientError.invalid("Refresh-token identity or device binding failed. Your session has been kept.")
+        }
+        // Keycloak can enforce the offline session lifetime server-side, without a JWT expiration.
+        if let value = claims["exp"] {
+            guard let expiry = value as? NSNumber, CFGetTypeID(expiry) != CFBooleanGetTypeID(),
+                expiry.doubleValue.isFinite,
+                expiry.doubleValue == 0 || expiry.doubleValue > max(issued.doubleValue, now.timeIntervalSince1970)
+            else { throw ClientError.invalid("Invalid offline session lifetime.") }
         }
     }
 }

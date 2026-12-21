@@ -1,0 +1,24 @@
+{
+	admin off
+	auto_https off
+}
+
+:8080 {
+	request_header -Tailscale-*
+	request_header -X-Forwarded-*
+	handle /v1/* {
+		reverse_proxy gateway:8080
+	}
+	@identity path /realms/nephos/.well-known/openid-configuration /realms/nephos/protocol/openid-connect/* /realms/nephos/login-actions/* /resources/*
+	handle @identity {
+		reverse_proxy keycloak:8080 {
+			header_up Host {$PUBLIC_HOST}
+			header_up X-Forwarded-Host {$PUBLIC_HOST}
+			header_up X-Forwarded-Proto https
+			header_up X-Forwarded-Port 443
+		}
+	}
+	handle {
+		respond "Not found" 404
+	}
+}

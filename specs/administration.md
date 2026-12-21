@@ -15,68 +15,12 @@ and the operator's configured authentication/MFA policy.
 
 ## Media-user sign-in
 
-The primary administrator and mobile enrollment flow is now described in
-[admin-console.md](admin-console.md): known user, one-time QR, independently
-revocable device session. New accounts do not require email. The console no
-longer uses a PIN-request dashboard as the primary onboarding interface.
-Existing device refresh sessions survive the change.
-
-### Legacy provider compatibility
-
-The admin console is the only account-creation path. Creating a known account
-does not email a credential. The legacy email/PIN provider contract remains
-available for existing configured accounts and compatibility qualification;
-it is not the new native client's primary login. Public
-`POST /realms/nephos/nephos-admin/request-pin` accepts bounded JSON
-`{"email":"known@example.test","clientId":"nephos-ios"}` and generates an eight-digit,
-one-use, 30-minute PIN only for a known enabled account. Its response contains
-only `{"expiresIn":1800}`, never the PIN or user ID. Invalid input returns 400,
-unknown/disabled accounts 404, rate limits 429 with `Retry-After: 60`, and
-dependency failures 503. Email is trimmed, lowercased and format-validated.
-Requests are limited to ten per IP per minute and one per normalized email per
-60 seconds. After cooldown, repeated pending requests return the original
-remaining lifetime without replacing the PIN.
-
-The private compatibility endpoint
-`GET /realms/nephos/nephos-admin/pin-requests` requires
-`X-Nephos-Identity-Service-Key`; neither that key nor operator credentials
-are available to the native client. The legacy response is
-`{"requests":[{"email":"known@example.test","username":"known","pin":"12345678","expiresAt":"...Z"}]}`.
-Requested PIN ciphertext (AES-256-GCM, random IV, account-bound authenticated
-data, a domain-separated key derived from `NEPHOS_PIN_PEPPER`), expiry and the
-peppered HMAC verifier share one single-use record. PINs are never logged.
-Consumption, revocation, expiry, disabled users and manual reissue remove the
-requested entry. Legacy private manual issuance returns the PIN only in its
-response, replacing the earlier PIN; it is not cached in the operator session.
-Invalid grant attempts are
-limited to ten per account per 15 minutes. Keycloak and the public API must use
-HTTPS at the deployment edge.
-
-Legacy clients submit the email and PIN to the Keycloak token endpoint using
-the `urn:nephos:params:oauth:grant-type:login-pin` OAuth extension grant. It
-receives normal Keycloak OIDC access, ID and offline refresh tokens; Nephos does
-not mint a parallel token format. The PIN is the bootstrap credential for that
-device, not a reusable password. API access tokens last five minutes. Offline
-refresh sessions expire after 180 days without successful renewal; the realm has
-no absolute offline-session maximum. An operator can revoke a device session sooner.
-
-The private console can list/revoke a single Nephos iOS device. Revocation
-removes its Keycloak offline session and is checked immediately by each
-protected API request through Keycloak token introspection. Disabling platform
-access also disables the Keycloak user and removes all recorded Nephos iOS
-sessions. APIs fail closed with HTTP 503 if Keycloak cannot report session
-status; clients should retry and must not interpret that outage as a sign-out.
-
-The PIN grant and its admin resource use Keycloak's internal provider SPIs.
-They are built into the custom `nephos-keycloak:26.8.1` image and intentionally
-pinned to Keycloak 26.8.1. Upgrades must rebuild the provider and pass
-`scripts/identity-production-smoke.py` against the proposed Keycloak version
-before deployment. The API introspection client and PIN HMAC pepper are
-separate generated secrets (`API_INTROSPECTION_CLIENT_SECRET` and
-`NEPHOS_PIN_PEPPER`). The identity extension also uses
-`IDENTITY_ADMIN_SERVICE_KEY`, distinct from the library administration key.
-Keep all three in the protected environment and rotate them only as an explicit
-credential migration.
+Use the [private console](admin-console.md) to create a known account and
+issue its first passkey registration QR. No email is required. Use the reusable
+server QR for later sign-ins. Neither code is exchanged for application tokens.
+Keycloak owns WebAuthn, OIDC and session state; the private admin provider
+manages accounts, action links and device sessions, not custom OAuth grants.
+See [passkey enrollment](qr-enrollment.md) for the breaking cutover.
 
 ## Deployment and upgrade
 
@@ -88,21 +32,14 @@ docker compose up -d --build
 ```
 
 Include your existing Compose/environment overrides in these commands. Do not
-drop a LAN/HTTPS override while upgrading. The upgrade helper adds missing secrets, including `ADMIN_OIDC_CLIENT_SECRET`,
-`ADMIN_SESSION_SECRET`, `ADMIN_SESSION_STORE_PASSWORD`,
-`API_INTROSPECTION_CLIENT_SECRET`, `IDENTITY_ADMIN_SERVICE_KEY` and
-`NEPHOS_PIN_PEPPER`; existing credentials are not rotated.
+drop a trusted HTTPS override while upgrading. The upgrade helper adds missing
+service credentials without rotating old values. Use the [tailnet wrapper](operations.md#tailscale-serve)
+when deploying with MagicDNS. Back up existing identity data first.
 
-Compose starts the private session store, completes `admin-init`, then starts
-the console. Bootstrap is idempotent: it configures the named operator and
-introspection clients, the master realm's explicit private frontend origin and
-brute-force protection, and the public realm's mobile scope/listener/session policy.
-It merges the named persistent-login profile/policy, enables DPoP for new QR
-enrollments, sets 180-day inactivity with no absolute offline maximum, disables
-single-use refresh rotation, and removes shorter mobile client overrides.
-Unrelated policies, users, credentials, and existing sessions are preserved;
-legacy bearer sessions are not rebound or logged out. Realm import alone does
-not perform this upgrade. The operator client's scope permits the existing
+The private bootstrap configures operator and introspection clients, the master
+realm frontend, the public passkey flow, PKCE, 180-day offline inactivity and
+refresh-only DPoP. Mobile sessions are revoked once on migration. Ordinary
+restarts do not sign users out again. The operator client permits the existing
 master `admin` role; bootstrap does not assign that role to any user.
 
 Defaults:

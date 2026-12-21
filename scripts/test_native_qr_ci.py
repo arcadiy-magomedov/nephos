@@ -37,15 +37,26 @@ class FixtureTests(unittest.TestCase):
         realm = {
             "clients": [
                 {"clientId": "other", "attributes": {"unchanged": "true"}},
-                {"clientId": "nephos-ios", "attributes": {"pkce.code.challenge.method": "S256"}},
+                {
+                    "clientId": "nephos-ios",
+                    "standardFlowEnabled": True,
+                    "attributes": {"pkce.code.challenge.method": "S256"},
+                },
             ]
         }
         with self.assertRaisesRegex(fixture_module.FixtureError, "must require DPoP"):
             fixture.configure_realm(realm)
-        self.assertNotIn("nephos.qr.dpop.required", realm["clients"][1]["attributes"])
-        realm["clients"][1]["attributes"]["nephos.qr.dpop.required"] = "true"
+        self.assertNotIn("clientProfiles", realm)
+        realm["clientProfiles"] = {
+            "profiles": [
+                {
+                    "executors": [
+                        {"executor": "dpop-bind-enforcer", "configuration": {"allow-only-refresh-token-binding": True}}
+                    ]
+                }
+            ]
+        }
         configured = fixture.configure_realm(realm)
-        self.assertEqual(configured["clients"][1]["attributes"]["nephos.qr.dpop.required"], "true")
         self.assertEqual(configured["clients"][1]["attributes"]["pkce.code.challenge.method"], "S256")
         self.assertEqual(configured["clients"][0], {"clientId": "other", "attributes": {"unchanged": "true"}})
 

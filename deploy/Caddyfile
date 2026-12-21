@@ -1,5 +1,5 @@
 {$PUBLIC_HOST} {
-	@identity_management path /realms/nephos/nephos-admin/users /realms/nephos/nephos-admin/users/* /realms/nephos/nephos-admin/identities /realms/nephos/nephos-admin/identities/* /realms/nephos/nephos-admin/pin-requests
+	@identity_management path /realms/nephos/nephos-admin /realms/nephos/nephos-admin/*
 	handle @identity_management {
 		respond "Not found" 404
 	}

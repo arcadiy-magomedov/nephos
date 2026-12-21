@@ -46,7 +46,7 @@ flowchart TB
     end
 
     subgraph identity["Identity provider ownership"]
-        idp["Auth server: OIDC PIN grant and device sessions"]
+        idp["Keycloak: WebAuthn, OIDC and device sessions"]
         iddb[("Identity persistence")]
     end
 
@@ -86,7 +86,7 @@ flowchart TB
     privateGw -->|"Operator authorization"| dashboards
 
     client -->|"HTTPS APIs and ranged media"| edge
-    client -->|"OIDC PIN token exchange and refresh"| login
+    client -->|"Passkey, authorization code + PKCE and refresh"| login
     library -->|"Per-request token introspection"| idp
     face -->|"Per-request token introspection"| idp
     admin -->|"Private network plus admin authentication"| privateGw

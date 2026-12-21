@@ -17,12 +17,7 @@ actor UploadAuthorization {
         else { throw CancellationError() }
         if let renewal { return try await renewal.value }
         if !forceRefresh, saved.expiresAt.timeIntervalSinceNow > 60 { return saved }
-        let store = self.store
-        let task = Task { @concurrent in
-            let updated = try await AuthSession.renewCredentials(saved, store: store)
-            try await store.update { try $0.refresh(updated, previous: saved) }
-            return updated
-        }
+        let task = Task { try await SessionRenewal.shared.refresh(saved, store: store) }
         renewal = task
         defer { renewal = nil }
         return try await task.value

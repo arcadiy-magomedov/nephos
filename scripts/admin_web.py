@@ -16,7 +16,7 @@ from datetime import UTC, datetime, timedelta
 import admin_status
 import qrcode
 import requests
-from admin_config import CALLBACK, CLIENT_ID, IDENTITY_PUBLIC_URL, ISSUER, PUBLIC_URL
+from admin_config import CALLBACK, CLIENT_ID, IDENTITY_PUBLIC_URL, ISSUER, PUBLIC_URL, origin
 from admin_telemetry import instrument, logger, propagator, tracer
 from authlib.integrations.base_client.errors import OAuthError
 from authlib.integrations.flask_client import OAuth
@@ -34,6 +34,11 @@ from requests.exceptions import RequestException
 from werkzeug.exceptions import HTTPException
 
 IDENTITY = os.environ["IDENTITY_URL"].rstrip("/")
+MEDIA_ORIGIN = os.environ.get("NEPHOS_PUBLIC_ORIGIN")
+if MEDIA_ORIGIN:
+    MEDIA_ORIGIN = origin(MEDIA_ORIGIN)
+    if not MEDIA_ORIGIN.startswith("https://"):
+        raise ValueError("NEPHOS_PUBLIC_ORIGIN must use HTTPS.")
 LIBRARY = os.environ["LIBRARY_ADMIN_URL"].rstrip("/")
 BACKCHANNEL = IDENTITY + "/realms/master"
 SESSION_SECONDS = 8 * 60 * 60
@@ -154,11 +159,11 @@ def operation_status(value):
 def invitation_status(value):
     return {
         "pending": "Waiting for scan",
-        "used": "Device connected",
-        "consumed": "Device connected",
+        "used": "Invitation used",
+        "consumed": "Invitation used",
         "expired": "Expired",
         "cancelled": "Cancelled",
-        "revoked": "Revoked",
+        "revoked": "No longer active",
     }.get(value, "Status unconfirmed")
 
 
@@ -502,15 +507,50 @@ def dependency_state(load, description):
         return [], "Could not load " + description + ". The state is unconfirmed; refresh the page."
 
 
+def qr_image(payload):
+    output = io.BytesIO()
+    qrcode.make(json.dumps(payload, separators=(",", ":")), image_factory=SvgPathImage, border=4).save(output)
+    return base64.b64encode(output.getvalue()).decode("ascii")
+
+
+@app.get("/users/server-qr")
+def server_qr():
+    operator_token()
+    if not MEDIA_ORIGIN:
+        abort(503, description="Configure NEPHOS_PUBLIC_ORIGIN to display a server QR code.")
+    return render_template(
+        "server-qr.html", section="users", server=MEDIA_ORIGIN, qr_data=qr_image({"version": 2, "server": MEDIA_ORIGIN})
+    )
+
+
+def registration_image(payload):
+    if (
+        not isinstance(payload, dict)
+        or set(payload) != {"version", "server", "enrollment"}
+        or payload["version"] != 2
+        or payload["server"] != MEDIA_ORIGIN
+        or not isinstance(payload["enrollment"], str)
+        or not re.fullmatch(
+            re.escape(MEDIA_ORIGIN)
+            + r"/realms/nephos/login-actions/action-token\?key=[A-Za-z0-9._-]+&client_id=nephos-ios",
+            payload["enrollment"],
+        )
+    ):
+        abort(502, description="The identity server returned an invalid registration code. Check the server origin.")
+    return qr_image(payload)
+
+
 def invitation_record(value):
-    return {**value, "id": value["inviteId"], "status": "pending" if value["status"] == "active" else value["status"]}
+    return {
+        "id": value["inviteId"],
+        "status": "pending" if value["status"] == "active" else value["status"],
+        "expiresAt": value["expiresAt"],
+    }
 
 
 def user_context(subject, data=None):
     data = data or user_record(subject)
-    devices, devices_error = dependency_state(
-        lambda: identity_call("/users/" + subject + "/devices")["devices"], "devices"
-    )
+    devices, devices_error = dependency_state(lambda: identity_call("/users/" + subject + "/devices"), "devices")
     invites, invitations_error = dependency_state(
         lambda: identity_call("/users/" + subject + "/invitations")["invitations"], "invitations"
     )
@@ -520,11 +560,12 @@ def user_context(subject, data=None):
         "libraries": data["libraries"],
         "memberships": data["memberships"],
         "operation": None,
-        "devices": devices,
+        "devices": devices["devices"] if not devices_error else [],
+        "has_passkey": devices["hasPasskey"] if not devices_error else None,
         "devices_error": devices_error,
         "invitations": [invitation_record(item) for item in invites],
         "invitations_error": invitations_error,
-        "device_command": str(uuid.uuid4()),
+        "media_origin": MEDIA_ORIGIN,
     }
 
 
@@ -586,7 +627,7 @@ def user_access(subject):
         "confirm.html",
         section="users",
         heading=("Disable" if user["enabled"] else "Enable") + " access for " + user["displayName"] + "?",
-        explanation="All user sessions and QR codes will be revoked. Media is retained."
+        explanation="All user sessions and pending registration invitations will be revoked. Media is retained."
         if user["enabled"]
         else "The account can connect after the server confirms the change. Revoked sessions are not restored.",
         fields={
@@ -600,10 +641,12 @@ def user_access(subject):
     )
 
 
-@app.route("/users/<uuid:subject>/devices/<uuid:device>/revoke", methods=["GET", "POST"])
+@app.route("/users/<uuid:subject>/devices/<device>/revoke", methods=["GET", "POST"])
 def revoke_device(subject, device):
     operator_token()
-    subject, device = str(subject), str(device)
+    subject = str(subject)
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", device):
+        abort(404, description="Invalid session identifier.")
     if request.method == "POST":
         form_values()
         try:
@@ -649,28 +692,24 @@ def create_invitation(subject):
     user = data["user"]
     if not user["enabled"]:
         abort(409, description="The account is disabled. New devices cannot connect.")
+    if not MEDIA_ORIGIN:
+        abort(503, description="Configure NEPHOS_PUBLIC_ORIGIN to issue a registration QR code.")
     if request.method == "GET":
-        return render_template(
-            "invitation.html", **user_context(subject, data), invitation=None, command=str(uuid.uuid4())
-        )
-    values = form_values()
-    command = identifier(values["command"])
+        context = user_context(subject, data)
+        if context["has_passkey"] is not False:
+            abort(409, description="Registration is only available for accounts without a passkey.")
+        return render_template("invitation.html", **context, invitation=None)
+    form_values()
     try:
-        invitation = identity_call("/users/" + subject + "/invitations", {"commandId": command})
+        invitation = identity_call("/users/" + subject + "/invitations", method="POST")
     except (urllib.error.URLError, TimeoutError) as error:
+        if isinstance(error, urllib.error.HTTPError) and error.code == 409:
+            abort(409, description="Registration is no longer available. Check the passkey status.")
         if isinstance(error, urllib.error.HTTPError) and error.code < 500:
             raise
         logger.warning("QR issuance could not be confirmed", extra={"error_type": type(error).__name__})
-        return render_template(
-            "invitation.html", **user_context(subject, data), invitation=None, command=command, issue_error=True
-        ), 503
-    svg_data = None
-    if "qr" in invitation:
-        output = io.BytesIO()
-        qrcode.make(json.dumps(invitation["qr"], separators=(",", ":")), image_factory=SvgPathImage, border=4).save(
-            output
-        )
-        svg_data = base64.b64encode(output.getvalue()).decode("ascii")
+        return render_template("invitation.html", **user_context(subject, data), invitation=None, issue_error=True), 503
+    svg_data = registration_image(invitation.get("qr")) if invitation["status"] == "active" else None
     return render_template(
         "invitation.html", **user_context(subject, data), invitation=invitation_record(invitation), qr_data=svg_data
     )
@@ -693,11 +732,11 @@ def cancel_invitation(subject, invite):
     try:
         identity_call("/users/" + str(subject) + "/invitations/" + str(invite), method="DELETE")
     except urllib.error.HTTPError as error:
-        if error.code == 409:
-            flash("This QR code was already used, expired, or revoked. Check the devices list below.")
+        if error.code in (404, 409):
+            flash("This QR code was already used, expired, or revoked. Check the passkey status.")
             return redirect("/users/" + str(subject), code=303)
         raise
-    flash("Invitation cancelled. This QR code no longer grants access.")
+    flash("Invitation cancelled. This QR code can no longer register a passkey.")
     return redirect("/users/" + str(subject), code=303)
 
 
@@ -974,7 +1013,7 @@ def overview_page():
 
 @app.post("/")
 def action():
-    token = operator_token()
+    operator_token()
     form = form_values()
     action = form["action"]
     if action == "create":
@@ -992,13 +1031,6 @@ def action():
         operation = wait_operation(operation)
         if operation["status"] != "completed":
             return redirect("/operations/" + operation["id"], code=303)
-        if form.get("email"):
-            call(
-                IDENTITY + "/admin/realms/nephos/users/" + operation["subject"],
-                {"email": form["email"].strip()},
-                token=token,
-                method="PUT",
-            )
         flash("User and personal library created.")
         return redirect("/users/" + operation["subject"], code=303)
     if action in ("access", "directory"):

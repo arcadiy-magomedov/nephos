@@ -45,6 +45,9 @@ try:
     for path in (
         "/admin/",
         "/realms/master/.well-known/openid-configuration",
+        "/realms/nephos/nephos-admin/users",
+        "/realms/nephos/nephos-admin/identities",
+        "/realms/nephos/nephos-admin/request-pin",
         "/internal/admin/state",
         "/internal/v1/admin/state",
         "/internal/v1/faces/jobs",

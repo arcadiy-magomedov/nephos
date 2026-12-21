@@ -142,8 +142,8 @@ uncertainties are resolved.
 
 ### 5.1 M0 probes and concrete outcomes
 
-- Provision a known user, request a single-use PIN with email only from iOS,
-  read it in the private console for manual delivery, obtain OIDC/offline refresh
+- Provision a known user, issue a private registration QR, register a passkey
+  in the system browser, obtain OIDC/offline refresh
   tokens, revoke one device, and disable membership. Record the pinned
   Keycloak extension and any gap against R08/R09.
 - Exercise PhotoKit export, background transfer, limited access, and local
@@ -245,7 +245,7 @@ Implemented on `feature/mvp-foundation`:
 - Authorized bounded galleries, UTC timeline counts, previews, ranged originals,
   capture-date ordering, and persisted renewable 30-day offload holds.
 - Dedicated private administration, known-user provisioning, personal libraries,
-  enable/disable controls, and one-time PIN issue/revocation through the private
+  enable/disable controls, and one-time passkey invitation management through the private
   identity service.
 - Native iOS implementation under `ios/`; its README records supported resources,
   exact build commands, and actual native/device verification status.

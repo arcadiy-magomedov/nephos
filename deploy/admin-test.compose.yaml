@@ -12,6 +12,7 @@ services:
       ADMIN_IDENTITY_PUBLIC_URL: http://localhost:28081
   admin-console:
     environment:
+      NEPHOS_PUBLIC_ORIGIN: https://localhost:28443
       ADMIN_PUBLIC_URL: http://localhost:28082
       ADMIN_IDENTITY_PUBLIC_URL: http://localhost:28081
     ports: !override ["127.0.0.1:28082:8080"]

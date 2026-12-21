@@ -1,4 +1,7 @@
 services:
+  admin-console:
+    environment:
+      NEPHOS_PUBLIC_ORIGIN: https://${PUBLIC_HOST:?Set PUBLIC_HOST to your canonical DNS hostname}
   keycloak:
     command: ["start", "--import-realm"]
     environment:

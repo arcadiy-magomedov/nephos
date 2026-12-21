@@ -10,7 +10,7 @@ The app supports **QR sign-in, a local Photos gallery, and optional automatic ba
 - Original-quality file sharing through the native iOS share sheet.
 - Explicit local-only deletion with both Nephos and system Photos confirmation.
 - Remote revocation and explicit device-only sign-out.
-- Secure enrollment recovery and automatic restoration of saved sessions.
+- System-browser passkey enrollment and automatic restoration of saved sessions.
 - Durable growing upload batches with pause/resume, retries, grouped history and error details.
 - All-networks, Wi-Fi-only and Disabled automatic-upload policies (Disabled by default).
 - Shared Gallery/Uploads thumbnails with real byte-weighted radial progress.
@@ -134,12 +134,9 @@ fixture app's process, verifies transfers still finish with exact bytes and MIME
 types, then resumes it and checks persisted completion results. No Photos access,
 personal files or live Nephos deployment are involved.
 
-The optional real-enrollment test skips without a fresh invitation image.
-[Real-service qualification](native-qr-ci.md) provisions an isolated
-Keycloak/Library fixture and supplies that image; it exercises a persisted request,
-a deliberately lost exchange response, cold restoration, and actual token refresh.
-It never injects bearer tokens or bypasses TLS. Use a disposable simulator for the
-fixture, not an existing development device.
+[Real-service qualification](native-qr-ci.md) supplies a real registration QR
+and drives a virtual browser authenticator. Use a disposable simulator only.
+The production app uses the system browser and the user's own passkey.
 
 ## Persistent session contract
 
@@ -162,55 +159,13 @@ one operation. Replacement credentials are persisted before they become active.
 The checked-in Keycloak realm config sets offline-session inactivity to **180
 days** (`15552000` seconds) and disables the absolute offline-session maximum.
 Successful renewal extends the inactivity window. If the device cannot renew
-for 180 days, it must be enrolled again. The app renews when access is needed;
+for 180 days, the user must sign in again. The app renews when access is needed;
 iOS background execution is opportunistic, not a guaranteed keepalive.
 
-New QR enrollments require DPoP in both the client and the checked-in realm.
-Existing saved legacy sessions remain usable without being silently rebound.
-Realm import alone does not upgrade existing deployments: the idempotent
-`admin-init` bootstrap installs the mobile policy and 180-day timeout while
-preserving users, sessions, and unrelated policies. See
-[the server contract](qr-enrollment.md) for upgrade details.
-
-- Only documented terminal session/account/credential-expiry errors (not every `invalid_grant`)
-  or rejection after one authenticated refresh retry require sign-in again.
-- Network, TLS, discovery, server-identity, Keychain, and temporary service errors
-  preserve credentials and offer retry; they do not grant offline API access.
-- Administrator revocation, disabled accounts, lost Keychain credentials, or
-  local sign-out can end the session.
-- Remote sign-out uses the discovered RFC7009 revocation endpoint with a fresh
-  same-key proof and requires HTTP 200 before deleting credentials.
-  Device-only sign-out is explicitly separate and does not claim remote revocation.
-
-New qualified enrollments bind refresh tokens to the enrollment P-256 key.
-Each exchange, refresh, receipt recovery, and revocation generates a fresh ES256
-DPoP proof; access tokens remain five-minute Bearer tokens. The client verifies
-ID/access signatures. Keycloak's HS512 refresh credentials are opaque: their
-receipt is authenticated by nonredirecting HTTPS, not public JWKS verification.
-The client checks returned identity/lifetime metadata and `cnf.jkt` consistency,
-rejecting key changes or bearer downgrade. Decoded refresh claims never authorize
-API access. Nonce negotiation permits one retry with a new proof. Proof, clock,
-and configuration failures preserve the session.
-
-Single-use refresh rotation is deliberately disabled: the last durable refresh
-token remains usable with the same device key after a lost response, but only
-within the actual finite server lifetime described above. Existing bearer sessions
-are not silently rebound; protection requires a new admin-authorized enrollment.
-
-Credentials and the enrollment journal retain the existing Keychain service,
-account IDs, encoding, and account hashes. Legacy credentials migrate before the
-old record is removed. Storage uses
-`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`: it is device-local,
-non-synchronizing, and unavailable until first unlock after restart. A failed
-Keychain deletion is reported, not presented as successful sign-out. Production
-Keychain operations run on a dedicated actor rather than blocking the UI.
-
-The QR's immutable request ID, nonce, installation ID, and P-256 key are saved
-before exchange. A crash or lost response resumes that same request, within the
-server's bounded recovery window. Credentials and the device key are committed
-atomically. New physical-device keys use CryptoKit Secure Enclave P-256 with an
-opaque Keychain-stored representation and no per-renewal biometric prompt.
-Previously saved software keys remain readable; they cannot be imported into the
-Secure Enclave. Simulator and macOS unit tests explicitly use software keys, so
-they do not qualify hardware protection. Bearer access tokens remain outside the
-DPoP constraint; full API DPoP is separate scope.
+The [passkey cutover](qr-enrollment.md) discards old account sessions and
+pending enrollment credentials while preserving the installation identifier.
+Sign in again using the registration QR the first time, then the server-only QR
+when the passkey is available. Biometric approval happens in the system browser.
+The app uses an independent, device-local DPoP key for protected refresh and
+revocation. A synced passkey does not sync the device session. Sign-out on this
+device alone is not confirmation of remote revocation.

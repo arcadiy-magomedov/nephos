@@ -233,7 +233,7 @@ def main():
     admin_url = IDENTITY + "/admin/realms/nephos"
     realm = request(admin_url, token=admin)
     assert realm["registrationAllowed"] is False
-    assert realm["browserFlow"] == "nephos-passkeys"
+    assert realm["browserFlow"] == "nephos-passkeys-v2"
     print("PASS: closed registration and passkey-only browser flow configured")
     client_id = "smoke-" + uuid.uuid4().hex
     client_secret = secrets.token_hex(32)

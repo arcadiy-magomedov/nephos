@@ -126,90 +126,42 @@ stateDiagram-v2
 
 ### 1b. Single-use QR invitation lifecycle
 
-Models `EnrollmentResource.java`, `QrGrant.java`, `EnrollmentStore.java`, and
-the admin console polling UI (`invitation.html` / `invitation.js`).
+The private console requests a Keycloak registration action, never a login token.
 
 ```mermaid
 stateDiagram-v2
-    [*] --> Active : Admin issues QR [user enabled, active invites < 10, 10m TTL]
-
-    Active --> Used : Device exchanges valid QR + challenge + DPoP [creates offline session + 10m recovery receipt]
-    Active --> Expired : 10m TTL elapsed [now >= expiresAt]
-    Active --> Cancelled : Admin cancels QR [DELETE invitation]
-    Active --> Revoked : User disabled or epoch advanced
-
-    Used --> Used : Same device + key + binding retries [within 10m deliveryUntil and session still valid]
-    Used --> UsedReceiptExpired : 10m recovery window elapsed [receipt scrubbed, session stays active]
-    Used --> Revoked : Linked session revoked or user disabled [receipt deleted]
-    Used --> Used : Admin DELETE rejected with 409 [preserves receipt and active session]
-
-    Expired --> [*]
+    [*] --> Active : Operator verifies user and issues registration QR
+    Active --> Cancelled : Cancel or replace before use
+    Active --> Expired : Five minutes elapse
+    Active --> Registered : User creates passkey in system browser
     Cancelled --> [*]
-    Revoked --> [*]
-    UsedReceiptExpired --> [*]
-
-    note right of Revoked
-        Admin console and invitation.js treat revoked as
-        a terminal state, hide the QR code, and stop polling.
-    end note
+    Expired --> [*]
+    Registered --> [*]
 ```
 
 ## 2. iOS enrollment and persistent session state machine
 
-Models `SignInModel.Screen` (`SignInModel.swift`), `AppRootView.swift`,
-`SignInView.swift`, `QREnrollmentClient.swift`, and `OAuthResponse.tokens`.
-
 ```mermaid
 stateDiagram-v2
-    [*] --> Restoring : App launch
-
-    Restoring --> Welcome : Vault empty [no session, no pending enrollment]
-    Restoring --> Connecting : Vault has pending enrollment [same installationID]
-    Restoring --> SignedIn : Vault has saved session [shows local Photos immediately, validates async]
-    Restoring --> Recovery : Keychain unreadable or pending identity mismatch
-
-    Welcome --> Scanner : Tap Scan QR code
-    Welcome --> Connecting : Import QR image from Photos
-
-    Scanner --> Welcome : Tap Cancel or app backgrounds
-    Scanner --> Connecting : Camera decodes QR payload
-    Scanner --> QrError : Camera permission or scanner error
-
-    QrError --> Scanner : Tap Scan again
-    QrError --> Connecting : Choose QR from Photos
-
-    Connecting --> SignedIn : Exchange + Keychain commit succeeded [even if post-commit check hits transient outage]
-    Connecting --> QrError : Invalid QR/image or invalidating server error [clears pending]
-    Connecting --> Recovery : Transient outage, lost response, or non-invalidating error [vault.pending kept]
-
-    state SignedIn {
-        [*] --> Connected : Validation ok [message empty]
-        Connected --> LocalOnlyNotice : Transient outage or unrecognized 4xx/5xx [shows Retry connection]
-        Connected --> AccessDisabledNotice : Library returns 403 Forbidden [shows Access disabled + Retry/Sign out]
-        LocalOnlyNotice --> Connected : Retry connection or foreground return succeeds
-        AccessDisabledNotice --> Connected : Account re-enabled and retry succeeds
-        LocalOnlyNotice --> LocalOnlyNotice : Retry fails again [local Photos stays usable]
-        AccessDisabledNotice --> AccessDisabledNotice : Account remains disabled [local Photos stays usable]
-    }
-
-    SignedIn --> Welcome : Validation or upload receives ClientError.signedOut [stops uploads, clears Keychain]
-    SignedIn --> Welcome : Remote sign-out revoked OR device-only sign-out [clears Keychain]
-    SignedIn --> Recovery : Remote sign-out failed or Keychain removal failed
-
-    Recovery --> Connecting : Tap Retry [replays saved pending enrollment or restores session]
-    Recovery --> SignedIn : Tap Retry [vault.current restored]
-    Recovery --> Welcome : Cancel sign-in [no saved session] or device-only sign-out [clears Keychain]
-    Recovery --> Recovery : Remote sign-out fails [or vault.current is nil]
-
-    note right of Recovery
-        DPoP proof errors map to invalidProof and preserve
-        vault.pending until Retry succeeds or the user
-        explicitly chooses Cancel sign-in.
-    end note
+    [*] --> Restoring
+    Restoring --> Welcome : No current device session
+    Restoring --> SignedIn : Current Keychain credentials
+    Restoring --> Retry : Secure storage unavailable
+    Welcome --> Register : Scan registration QR
+    Register --> Authorize : Return from Keycloak registration
+    Welcome --> Authorize : Scan reusable server QR
+    Register --> Welcome : Cancel or invalid link
+    Authorize --> SignedIn : Passkey, PKCE, token validation and Keychain commit
+    Authorize --> Welcome : Cancel or invalid callback
+    SignedIn --> SignedIn : Silent DPoP renewal
+    SignedIn --> Retry : Temporary failure, keep local Photos usable
+    Retry --> Restoring : Retry or foreground
+    SignedIn --> Welcome : Sign-out or definitive revocation
+    Welcome --> [*] : Close app
 ```
 
-There is no public registration, manually entered upload URL, or per-renewal
-biometric prompt.
+The registration callback never signs in by itself. There is no public
+registration, manually entered upload URL, or per-renewal biometric prompt.
 
 ## 3. Automatic backup and server upload state machines
 
@@ -483,4 +435,3 @@ stateDiagram-v2
 After `ConfirmedRevoked`, the revoked device returns to sign-in on its next
 protected API validation or upload authorization check; other sessions and
 stored media remain intact.
-

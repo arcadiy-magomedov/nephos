@@ -28,7 +28,7 @@ or design assets, not alternative specification locations.
 | [Administrator console](admin-console.md) | Screens, provisioning and device management |
 | [Administration API](administration-api.md) | Durable administrative commands |
 | [Private administration](administration.md) | Operator authentication, deployment and recovery |
-| [QR enrollment](qr-enrollment.md) | Keycloak and device-bound persistent sessions |
+| [Passkey enrollment](qr-enrollment.md) | Registration and reusable server QRs, Keycloak OIDC and device-bound renewal |
 | [Face analysis](face-analysis.md) | Existing inference, clustering and correction contracts |
 | [Cleanup](cleanup.md) | Deleted-resource retention and garbage collection |
 | [Deployment and backups](operations.md) | HTTPS, optional services, monitoring and restore |
