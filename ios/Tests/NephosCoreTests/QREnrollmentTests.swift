@@ -15,7 +15,8 @@ final class QREnrollmentTests: XCTestCase {
     private func parse(_ server: String, link: Any? = nil) throws -> EnrollmentQR {
         var fields: [String: Any] = ["version": 2, "server": server]
         fields["enrollment"] = link
-        return try EnrollmentQR.parse(String(decoding: JSONSerialization.data(withJSONObject: fields), as: UTF8.self))
+        let data = try JSONSerialization.data(withJSONObject: fields)
+        return try EnrollmentQR.parse(XCTUnwrap(String(data: data, encoding: .utf8)))
     }
 
     func testStrictServerOrSetupOnly() throws {

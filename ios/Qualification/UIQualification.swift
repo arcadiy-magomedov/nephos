@@ -66,6 +66,38 @@ final class QualificationApp: UIResponder, UIApplicationDelegate {
     }
 
     #if DEBUG && UI_QUALIFICATION && targetEnvironment(simulator)
+        private func fixtureQR(at origin: URL) async throws -> EnrollmentQR {
+            var request = HTTP.request(origin.appendingPathComponent("fixture/qr"))
+            request.setValue("image/png", forHTTPHeaderField: "Accept")
+            let image = try await HTTP.data(request, maximum: 32 * 1024 * 1024)
+            let qr = try await Task.detached {
+                try EnrollmentQR.parse(QRImageDecoder.payload(image))
+            }.value
+            guard qr.server == origin, qr.enrollment != nil else { throw QREnrollmentError.invalidQR }
+            return qr
+        }
+
+        private func fixtureCallback(for url: URL, origin: URL) async throws -> URL {
+            guard URLPolicy.sameOrigin(origin, url) else { throw QREnrollmentError.invalidQR }
+            var post = HTTP.request(
+                origin.appendingPathComponent("fixture/browser"), method: "POST",
+                body: Data(url.absoluteString.utf8), contentType: "text/plain; charset=utf-8")
+            post.setValue("text/plain", forHTTPHeaderField: "Accept")
+            post.timeoutInterval = 90
+            let response = try await HTTP.data(post, maximum: 32 * 1024)
+            guard let text = String(data: response, encoding: .utf8),
+                let callback = URL(string: text.trimmingCharacters(in: .newlines), encodingInvalidCharacters: false)
+            else { throw QREnrollmentError.invalidCallback }
+            return callback
+        }
+
+        private func verifyRevokedRefresh(_ current: Credentials) async throws {
+            do {
+                _ = try await AuthSession.renewCredentials(current)
+                throw ClientError.invalid("Revocation was not enforced.")
+            } catch ClientError.signedOut {}
+        }
+
         private func checkPasskeyFixture(_ raw: String?) async {
             struct Libraries: Decodable, Sendable { let items: [UploadLibrary] }
             var stage = "origin"
@@ -77,28 +109,12 @@ final class QualificationApp: UIResponder, UIApplicationDelegate {
                 stage = "reset"
                 try await store.remove()
                 stage = "image"
-                var request = HTTP.request(origin.appendingPathComponent("fixture/qr"))
-                request.setValue("image/png", forHTTPHeaderField: "Accept")
-                let image = try await HTTP.data(request, maximum: 32 * 1024 * 1024)
-                let qr = try await Task.detached {
-                    try EnrollmentQR.parse(QRImageDecoder.payload(image))
-                }.value
-                guard qr.server == origin, qr.enrollment != nil else { throw QREnrollmentError.invalidQR }
+                let qr = try await fixtureQR(at: origin)
                 stage = "discovery"
                 let signedIn = try await QREnrollmentClient.signIn(qr) { url in
                     let setup = url == qr.enrollment
                     stage = setup ? "enrollment" : "authorization"
-                    guard URLPolicy.sameOrigin(origin, url) else { throw QREnrollmentError.invalidQR }
-                    var post = HTTP.request(
-                        origin.appendingPathComponent("fixture/browser"), method: "POST",
-                        body: Data(url.absoluteString.utf8), contentType: "text/plain; charset=utf-8")
-                    post.setValue("text/plain", forHTTPHeaderField: "Accept")
-                    post.timeoutInterval = 90
-                    let response = try await HTTP.data(post, maximum: 32 * 1024)
-                    guard let text = String(data: response, encoding: .utf8),
-                        let callback = URL(
-                            string: text.trimmingCharacters(in: .newlines), encodingInvalidCharacters: false)
-                    else { throw QREnrollmentError.invalidCallback }
+                    let callback = try await self.fixtureCallback(for: url, origin: origin)
                     stage = setup ? "enrolled" : "exchange"
                     return callback
                 }
@@ -123,10 +139,7 @@ final class QualificationApp: UIResponder, UIApplicationDelegate {
                 guard let current = try await store.vault().current else { throw ClientError.signedOut }
                 try await AuthSession.revokeCredentials(current)
                 stage = "revoked-refresh"
-                do {
-                    _ = try await AuthSession.renewCredentials(current)
-                    throw ClientError.invalid("Revocation was not enforced.")
-                } catch ClientError.signedOut {}
+                try await verifyRevokedRefresh(current)
                 stage = "cleanup"
                 try await session.signOut()
                 guard try await store.vault().current == nil else { throw ClientError.signedOut }
@@ -154,8 +167,9 @@ final class QualificationApp: UIResponder, UIApplicationDelegate {
                     enrollment?.enrollment?.absoluteString
                     ?? issuer + "/login-actions/action-token?key=fixture&client_id=nephos-ios"
             }
-            let qr = try EnrollmentQR.parse(
-                String(decoding: JSONSerialization.data(withJSONObject: fields), as: UTF8.self))
+            let data = try JSONSerialization.data(withJSONObject: fields)
+            guard let payload = String(data: data, encoding: .utf8) else { throw QREnrollmentError.invalidQR }
+            let qr = try EnrollmentQR.parse(payload)
             var needsSetup = setup
             var challenge: String?
             let (_, form) = try await QREnrollmentClient.authorize(qr, discovery: discovery) { url in

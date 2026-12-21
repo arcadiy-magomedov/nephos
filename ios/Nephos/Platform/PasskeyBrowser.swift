@@ -24,8 +24,9 @@ final class PasskeyBrowser: NSObject, ASWebAuthenticationPresentationContextProv
             try Task.checkCancellation()
             return try await withCheckedThrowingContinuation { continuation in
                 pending = continuation
-                let browser = ASWebAuthenticationSession(url: url, callbackURLScheme: "nephos") {
-                    [weak self] callback, error in
+                let browser = ASWebAuthenticationSession(
+                    url: url, callbackURLScheme: "nephos"
+                ) { [weak self] callback, error in
                     let cancelled = (error as? ASWebAuthenticationSessionError)?.code == .canceledLogin
                     Task { @MainActor in
                         self?.finish(callback, cancelled: cancelled)
