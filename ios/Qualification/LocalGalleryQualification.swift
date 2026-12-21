@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreLocation
 import Photos
 import SwiftUI
 import os
@@ -12,14 +13,14 @@ struct LocalGalleryQualification: View {
     @State private var videoIdentifier = UserDefaults.standard.string(forKey: "gallery-video-identifier")
 
     var body: some View {
-        LocalGalleryView(session: session, library: library, signOut: {})
+        LibraryDashboard(session: session, library: library, signOut: {})
             .task(id: library.authorization) {
                 guard library.authorization == .authorized else { return }
                 do {
                     if !UserDefaults.standard.bool(forKey: "gallery-fixtures") {
                         try await seed()
                         UserDefaults.standard.set(true, forKey: "gallery-fixtures")
-                        library.refresh()
+                        library.inventoryChanged()
                     }
                     try await checkUploadInventory()
                     uploadInventoryVerified = true
@@ -61,12 +62,13 @@ struct LocalGalleryQualification: View {
         }
         let video = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mp4")
         defer { LocalMediaExport.remove(video) }
-        try await writeVideo(to: video)
+        try await Self.writeVideo(to: video)
         let photos = OSAllocatedUnfairLock(initialState: [String]())
         let videoID = OSAllocatedUnfairLock<String?>(initialState: nil)
         try await PHPhotoLibrary.shared().performChanges {
             for (index, image) in images.enumerated() {
                 let request = PHAssetChangeRequest.creationRequestForAsset(from: image)
+                request.location = CLLocation(latitude: 37.78, longitude: -122.42)
                 request.creationDate = Date().addingTimeInterval(-Double(index) * 86_400)
                 if let id = request.placeholderForCreatedAsset?.localIdentifier { photos.withLock { $0.append(id) } }
             }
@@ -82,7 +84,7 @@ struct LocalGalleryQualification: View {
         UserDefaults.standard.set(videoIdentifier, forKey: "gallery-video-identifier")
     }
 
-    private func writeVideo(to video: URL) async throws {
+    fileprivate static func writeVideo(to video: URL) async throws {
         let writer = try AVAssetWriter(outputURL: video, fileType: .mp4)
         let input = AVAssetWriterInput(
             mediaType: .video,
@@ -148,5 +150,84 @@ struct LocalGalleryQualification: View {
         guard Set(initial.pending.map(\.resourceSetID)) == Set(rebuilt.pending.map(\.resourceSetID)) else {
             throw ClientError.invalid("Photos source identity was not stable across upload database reconstruction.")
         }
+    }
+}
+
+struct ServerVideoQualification: View {
+    @State private var client: CatalogClient?
+    @State private var item: LocalMediaItem?
+    @State private var error: String?
+
+    var body: some View {
+        Group {
+            if let client, let item {
+                MediaVideoView(item: item, navigate: { _ in }, client: client)
+            } else if let error {
+                Text(error)
+            } else {
+                ProgressView()
+            }
+        }
+        .task {
+            guard client == nil else { return }
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).mp4")
+            defer { LocalMediaExport.remove(url) }
+            do {
+                try await LocalGalleryQualification.writeVideo(to: url)
+                let bytes = try Data(contentsOf: url)
+                VideoFixtureProtocol.bytes.withLock { $0 = bytes }
+                let configuration = URLSessionConfiguration.ephemeral
+                configuration.protocolClasses = [VideoFixtureProtocol.self]
+                let api = API(
+                    connection: try UploadDestination.fixture().connection, auth: VideoFixtureTokens(),
+                    session: URLSession(configuration: configuration))
+                client = CatalogClient(api: api)
+                item = LocalMediaItem(
+                    id: "server-only", kind: .video, capturedAt: nil, modifiedAt: nil,
+                    duration: 0, pixelWidth: 0, pixelHeight: 0,
+                    remote: .init(
+                        assetID: VideoFixtureProtocol.id, resourceSetID: nil, sharedBy: "Fixture",
+                        hasPreview: false, size: Int64(bytes.count), mediaType: "video/mp4"))
+            } catch {
+                self.error = error.localizedDescription
+            }
+        }
+    }
+}
+
+@MainActor
+private final class VideoFixtureTokens: AccessTokenProviding {
+    func accessToken() async throws -> String { "fixture" }
+}
+
+private final class VideoFixtureProtocol: URLProtocol, @unchecked Sendable {
+    static let id = UUID()
+    static let bytes = OSAllocatedUnfairLock(initialState: Data())
+
+    override static func canInit(with request: URLRequest) -> Bool { true }
+    override static func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+
+    override func startLoading() {
+        let bytes = Self.bytes.withLock { $0 }
+        guard let url = request.url, url.path == "/v1/assets/\(Self.id)/original",
+            request.value(forHTTPHeaderField: "Authorization") == "Bearer fixture",
+            let range = request.value(forHTTPHeaderField: "Range"), range.hasPrefix("bytes="),
+            let start = Int(range.dropFirst(6).prefix { $0 != "-" }),
+            let last = range.split(separator: "-").last, let end = Int(last),
+            start >= 0, end >= start, end < bytes.count, end - start < 1024 * 1024,
+            let response = HTTPURLResponse(
+                url: url, statusCode: 206, httpVersion: nil,
+                headerFields: [
+                    "Content-Type": "video/mp4", "Content-Length": "\(end - start + 1)",
+                    "Content-Range": "bytes \(start)-\(end)/\(bytes.count)",
+                ])
+        else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: bytes.subdata(in: start..<(end + 1)))
+        client?.urlProtocolDidFinishLoading(self)
     }
 }

@@ -9,16 +9,7 @@ struct AppRootView: View {
     var body: some View {
         Group {
             if model.screen == .signedIn {
-                NavigationStack {
-                    LocalGalleryView(session: model) { confirmSignOut = true }
-                        .toolbar(.hidden, for: .navigationBar)
-                        .navigationDestination(for: MediaRoute.self) { route in
-                            switch route {
-                            case .settings: MediaSettingsView(uploads: uploads)
-                            case .uploads: UploadsView(uploads: uploads)
-                            }
-                        }
-                }
+                LibraryDashboard(session: model) { confirmSignOut = true }
             } else if model.screen == .restoring {
                 MediaStyle.background.ignoresSafeArea()
             } else {

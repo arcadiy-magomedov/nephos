@@ -13,6 +13,16 @@ struct LocalMediaItem: Identifiable, Hashable, Sendable {
     let pixelWidth: Int
     let pixelHeight: Int
     var isLivePhoto = false
+    var remote: Remote?
+
+    struct Remote: Hashable, Sendable {
+        let assetID: UUID
+        let resourceSetID: UUID?
+        let sharedBy: String?
+        let hasPreview: Bool
+        var size: Int64 = 0
+        var mediaType = ""
+    }
 
     var aspectRatio: Double {
         guard pixelWidth > 0, pixelHeight > 0 else { return 1 }
