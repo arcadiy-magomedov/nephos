@@ -4,27 +4,75 @@
 import runpy
 import secrets
 import uuid
+from contextlib import contextmanager
 
 import smoke
+from passkey_fixture import authenticator, browser_args, register, sign_in
+from playwright.sync_api import sync_playwright
 
 release = runpy.run_path(str(smoke.ROOT / "scripts/release-smoke.py"))
 media = release["media"]
 request, API = smoke.request, smoke.API
 
 
+@contextmanager
+def human_owner():
+    # Only real media users can be disabled through the private administration API.
+    login = "sharing-" + uuid.uuid4().hex
+    users = smoke.IDENTITY + "/admin/realms/nephos/users"
+    issuer = request(API + "/v1/config")["issuer"]
+    with smoke.AdminSession() as admin:
+        admin.submit({"action": "create", "username": login})
+    subject = request(users + "?exact=true&username=" + login, token=smoke.admin_token())[0]["id"]
+    try:
+        invitation = request(
+            smoke.IDENTITY + "/realms/nephos/nephos-admin/users/" + subject + "/invitations",
+            method="POST",
+            headers={"X-Nephos-Identity-Service-Key": smoke.ENV["IDENTITY_ADMIN_SERVICE_KEY"]},
+        )
+        with sync_playwright() as runtime:
+            browser = runtime.chromium.launch(args=browser_args())
+            page = browser.new_page()
+            authenticator(page)
+            register(page, invitation["qr"]["enrollment"])
+            _, tokens = sign_in(page, issuer)
+            browser.close()
+        token = tokens["access_token"]
+        library = request(API + "/v1/libraries", token=token)["items"][0]["id"]
+        yield token, subject, library, [], login
+    finally:
+        smoke.sql(
+            """
+            CREATE TEMP TABLE owned AS SELECT library_id FROM library_members WHERE subject=:'subject';
+            DELETE FROM shares WHERE owner_subject=:'subject';
+            DELETE FROM catalog_upload_parts
+                WHERE upload_id IN (SELECT id FROM catalog_uploads WHERE subject=:'subject');
+            DELETE FROM catalog_uploads WHERE subject=:'subject';
+            DELETE FROM assets WHERE uploaded_by=:'subject';
+            DELETE FROM administration_events WHERE operation_id IN(
+                SELECT id FROM administration_operations WHERE subject=:'subject');
+            DELETE FROM administration_operations WHERE subject=:'subject';
+            DELETE FROM library_members WHERE subject=:'subject';
+            DELETE FROM principals WHERE subject=:'subject';
+            DELETE FROM libraries WHERE id IN (SELECT library_id FROM owned);
+            """,
+            subject=subject,
+        )
+        request(users + "/" + subject, method="DELETE", token=smoke.admin_token(), expected=204)
+        media["compose"]("run", "--rm", "--no-deps", "cleanup", "Nephos.Cleanup.dll", "--once")
+
+
 def main():
     smoke.wait("sharing API ready", lambda: request(API + "/health/library") == "Healthy")
     with (
-        media["account"]() as (owner, owner_id, library, uploads),
+        human_owner() as (owner, owner_id, library, uploads, owner_name),
         media["account"]() as (recipient, recipient_id, _, _),
         media["account"]() as (outsider, _, _, _),
     ):
         smoke.sql(
             """
-            UPDATE principals SET display_name='Owner',discoverable=true WHERE subject=:'owner';
             UPDATE principals SET display_name='Recipient',discoverable=true WHERE subject=:'recipient';
             """,
-            owner=owner_id,
             recipient=recipient_id,
         )
         directory = request(API + "/v1/users", token=owner)
@@ -39,7 +87,7 @@ def main():
             "assetIds": [first["assetId"]],
         }
         share = request(API + "/v1/shares/" + share_id, token=owner, method="PUT", data=definition)
-        assert share["assetIds"] == [first["assetId"]] and share["ownerName"] == "Owner"
+        assert share["assetIds"] == [first["assetId"]] and share["ownerName"] == owner_name
         request(API + "/v1/shares/" + share_id, token=outsider, method="PUT", data=definition, expected=404)
         shared_library = next(
             row for row in request(API + "/v1/libraries", token=recipient)["items"] if row["id"] == library
@@ -50,7 +98,7 @@ def main():
         assert snapshot["totalCount"] == 1
         page = request(prefix + "/snapshots/" + snapshot["id"] + "/assets", token=recipient)
         assert [row["id"] for row in page["items"]] == [first["assetId"]]
-        assert page["items"][0]["sharedBy"] == "Owner"
+        assert page["items"][0]["sharedBy"] == owner_name
         assert len(media["raw"]("/v1/assets/" + first["assetId"] + "/original", recipient)[0]) == 128
         request(API + "/v1/assets/" + private["assetId"] + "/original", token=recipient, expected=404)
         request(API + "/v1/assets/" + first["assetId"] + "/retention", token=recipient, method="POST", expected=404)
