@@ -14,7 +14,7 @@ final class PhotoImageLoader {
     @ObservationIgnored private var assetID: String?
 
     func load(
-        _ id: String, size: CGSize, thumbnail: Bool, manager: PHImageManager
+        _ id: String, size: CGSize, thumbnail: Bool, manager: PHImageManager, library: LocalMediaLibrary? = nil
     ) {
         cancel()
         if assetID != id { image = nil }
@@ -24,11 +24,8 @@ final class PhotoImageLoader {
         self.manager = manager
         let version = generation
         do {
-            let asset = try LocalMediaLibrary.asset(id)
-            let options = PHImageRequestOptions()
-            options.deliveryMode = thumbnail ? .opportunistic : .highQualityFormat
-            options.resizeMode = .fast
-            options.isNetworkAccessAllowed = !thumbnail
+            let asset = try library?.thumbnailAsset(id, size: size) ?? LocalMediaLibrary.asset(id)
+            let options = MediaImageCache.options(thumbnail: thumbnail)
             options.progressHandler = { [weak self] value, _, _, _ in
                 Task { @MainActor in
                     guard let self, self.generation == version else { return }

@@ -2,6 +2,7 @@ import SwiftUI
 
 struct MediaViewer: View {
     let library: LocalMediaLibrary
+    let gallery: GalleryModel?
     @Environment(\.dismiss) private var dismiss
     @State private var item: LocalMediaItem
     @State private var confirmDelete = false
@@ -12,15 +13,36 @@ struct MediaViewer: View {
     @State private var shareTask: Task<Void, Never>?
     @State private var preparingShare = false
 
-    init(item: LocalMediaItem, library: LocalMediaLibrary) {
+    init(item: LocalMediaItem, library: LocalMediaLibrary, gallery: GalleryModel? = nil) {
         self.library = library
+        self.gallery = gallery
         _item = State(initialValue: item)
     }
 
     var body: some View {
         VStack(spacing: 0) {
             header
-            if item.kind == .video {
+            if let source = item.remote {
+                if let client = gallery?.client {
+                    if item.kind == .video {
+                        MediaVideoView(item: item, navigate: navigate, client: client).id(item)
+                    } else {
+                        RemoteImage(client: client, assetID: source.assetID, size: 1280)
+                            .gesture(
+                                DragGesture(minimumDistance: 60).onEnded { value in
+                                    if abs(value.translation.width) > abs(value.translation.height) {
+                                        navigate(value.translation.width < 0 ? 1 : -1)
+                                    }
+                                }
+                            )
+                            .accessibilityAction(named: "Next item") { navigate(1) }
+                            .accessibilityAction(named: "Previous item") { navigate(-1) }
+                    }
+                    if let owner = source.sharedBy { Text("Shared by \(owner)").font(.callout) }
+                } else {
+                    ContentUnavailableView("Server unavailable", systemImage: "icloud.slash")
+                }
+            } else if item.kind == .video {
                 MediaVideoView(item: item, navigate: navigate).id(item)
             } else if item.isLivePhoto {
                 MediaLivePhotoView(item: item, library: library, navigate: navigate).id(item)
@@ -31,7 +53,7 @@ struct MediaViewer: View {
         .background(MediaStyle.background)
         .foregroundStyle(MediaStyle.text)
         .tint(MediaStyle.accent)
-        .safeAreaInset(edge: .bottom, spacing: 0) { shareButton }
+        .safeAreaInset(edge: .bottom, spacing: 0) { if item.remote == nil { shareButton } }
         .overlay {
             if deleting { ProgressView("Deleting from Photos").padding().background(.regularMaterial, in: Capsule()) }
         }
@@ -46,14 +68,15 @@ struct MediaViewer: View {
         } message: {
             Text(error ?? "")
         }
-        .onChange(of: library.items) { _, _ in
-            guard !deleting else { return }
+        .onChange(of: library.changeRevision) { _, _ in
+            guard !deleting, item.remote == nil else { return }
             if !library.contains(item) {
                 dismiss()
-            } else if let updated = library.items.first(where: { $0.id == item.id }) {
+            } else if let updated = library.item(withID: item.id) {
                 item = updated
             }
         }
+        .onChange(of: gallery?.revision) { if item.remote != nil { dismiss() } }
         .onDisappear { shareTask?.cancel() }
     }
 
@@ -75,26 +98,30 @@ struct MediaViewer: View {
             .multilineTextAlignment(.center)
             .frame(maxWidth: .infinity)
             .accessibilityElement(children: .combine)
-            Menu {
-                Button("Delete", systemImage: "trash", role: .destructive) { confirmDelete = true }
-                    .disabled(!library.canDelete(item))
-            } label: {
-                Label("Media options", systemImage: "ellipsis").labelStyle(.iconOnly)
-                    .frame(width: 44, height: 44)
-                    .background(MediaStyle.surface, in: Circle())
-            }
-            .disabled(deleting || preparingShare)
-            .accessibilityIdentifier("viewer.options")
-            .alert("Delete media?", isPresented: $confirmDelete) {
-                Button("Delete from Photos", role: .destructive) { delete() }
-                Button("Cancel", role: .cancel) {}
-            } message: {
-                Text(
-                    """
-                    Deleting from Photos can also delete this item from iCloud and other devices. \
-                    Any completed Nephos backup is kept. Check Uploads before deleting your only local copy.
-                    """
-                )
+            if item.remote != nil {
+                Image(systemName: "icloud").frame(width: 44, height: 44)
+            } else {
+                Menu {
+                    Button("Delete", systemImage: "trash", role: .destructive) { confirmDelete = true }
+                        .disabled(!library.canDelete(item))
+                } label: {
+                    Label("Media options", systemImage: "ellipsis").labelStyle(.iconOnly)
+                        .frame(width: 44, height: 44)
+                        .background(MediaStyle.surface, in: Circle())
+                }
+                .disabled(deleting || preparingShare)
+                .accessibilityIdentifier("viewer.options")
+                .alert("Delete media?", isPresented: $confirmDelete) {
+                    Button("Delete from Photos", role: .destructive) { delete() }
+                    Button("Cancel", role: .cancel) {}
+                } message: {
+                    Text(
+                        """
+                        Deleting from Photos can also delete this item from iCloud and other devices. \
+                        Any completed Nephos backup is kept. Check Uploads before deleting your only local copy.
+                        """
+                    )
+                }
             }
         }
         .padding(.horizontal, 16)
@@ -129,8 +156,12 @@ struct MediaViewer: View {
     }
 
     private func navigate(_ direction: Int) {
-        guard !deleting, !preparingShare, let next = library.neighbor(of: item, offset: direction) else { return }
-        item = next
+        guard !deleting, !preparingShare else { return }
+        if let gallery {
+            if let next = gallery.timeline.neighbor(of: item, offset: direction) { item = next }
+        } else if let next = library.neighbor(of: item, offset: direction) {
+            item = next
+        }
     }
 
     private func delete() {

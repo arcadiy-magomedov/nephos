@@ -48,6 +48,28 @@ struct UploadRepositoryTests {
     }
 
     @Test
+    func visibleItemsReturnLatestRevisionOnceAcrossPagesAndScopes() async throws {
+        let (repository, directory) = try repository()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let ids = (0...410).map { "photo-\($0)" }
+        try await repository.setPolicy(.wiFiOnly, scope: scope)
+        try await repository.appendDiscovery(ids.map { candidate($0) }, scope: scope)
+        let first = try #require(try await repository.items(localIdentifiers: [ids[0]], scope: scope).first)
+        try await succeed(first, in: repository)
+        let backups = try await repository.backups(for: [ids[0]], scope: scope)
+        #expect(backups[first.resourceSetID] == first.primaryResource?.id)
+        try await repository.appendDiscovery([candidate(ids[0], revision: "edited")], scope: scope)
+        #expect(try await repository.backups(for: [ids[0]], scope: scope).isEmpty)
+        try await repository.setPolicy(.wiFiOnly, scope: "other")
+        try await repository.appendDiscovery([candidate(ids[0], revision: "other")], scope: "other")
+        let items = try await repository.items(localIdentifiers: ids + [ids[0], "missing"], scope: scope)
+        #expect(items.count == ids.count)
+        #expect(Set(items.map(\.localIdentifier)) == Set(ids))
+        #expect(items.first { $0.localIdentifier == ids[0] }?.sourceRevision == "edited")
+        #expect(try await repository.items(localIdentifiers: [], scope: scope).isEmpty)
+    }
+
+    @Test
     func totalIncludesEntireInventoryAndGrowsBeyondTransferWindow() async throws {
         let (repository, directory) = try repository()
         defer { try? FileManager.default.removeItem(at: directory) }

@@ -36,6 +36,8 @@ actor SQLiteUploadRepository: UploadRepository {
             """)
         try database.execute("CREATE INDEX IF NOT EXISTS upload_item_groups ON upload_items(scope,phase,updated DESC)")
         try database.execute("CREATE INDEX IF NOT EXISTS upload_item_batches ON upload_items(batch_id,phase)")
+        try database.execute(
+            "CREATE INDEX IF NOT EXISTS upload_item_visible ON upload_items(scope,local_id,updated DESC)")
     }
 
     func setPolicy(_ policy: UploadPolicy, scope: String) throws {
@@ -148,13 +150,20 @@ actor SQLiteUploadRepository: UploadRepository {
 
     func items(localIdentifiers: [String], scope: String) throws -> [UploadItem] {
         var result: [UploadItem] = []
-        for id in Set(localIdentifiers) {
-            if let item = try decode(
-                database.rows(
-                    "SELECT payload FROM upload_items WHERE scope=? AND local_id=? ORDER BY updated DESC LIMIT 1",
-                    [.text(scope), .text(id)]
-                ).first)
-            {
+        let ids = Array(Set(localIdentifiers))
+        for start in stride(from: 0, to: ids.count, by: 400) {
+            let page = ids[start..<min(start + 400, ids.count)]
+            let placeholders = Array(repeating: "(?)", count: page.count).joined(separator: ",")
+            let rows = try database.rows(
+                """
+                WITH visible(local_id) AS (VALUES \(placeholders))
+                SELECT payload FROM visible JOIN upload_items ON upload_items.rowid=(
+                    SELECT rowid FROM upload_items AS candidate
+                    WHERE candidate.scope=? AND candidate.local_id=visible.local_id
+                    ORDER BY updated DESC,rowid DESC LIMIT 1)
+                """, page.map(UploadDatabase.Value.text) + [.text(scope)])
+            for row in rows {
+                guard let item = try decode(row) else { throw corrupt() }
                 result.append(item)
             }
         }

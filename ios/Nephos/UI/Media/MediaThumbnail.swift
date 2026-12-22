@@ -5,9 +5,10 @@ struct MediaThumbnail: View {
     let item: LocalMediaItem
     let manager: PHImageManager
     var upload: UploadItem?
+    var library: LocalMediaLibrary?
 
     var body: some View {
-        PhotoImageView(item: item, manager: manager, thumbnail: true)
+        PhotoImageView(item: item, manager: manager, thumbnail: true, library: library)
             .overlay {
                 if let upload, upload.phase != .succeeded, upload.phase != .failed, let progress = upload.progress {
                     UploadProgressSector(fraction: progress).fill(.black.opacity(0.45))

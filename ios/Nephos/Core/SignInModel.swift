@@ -13,6 +13,9 @@ final class SignInModel {
     private(set) var serverName = ""
     private(set) var signingOut = false
     private(set) var accessDenied = false
+    private(set) var catalogAPI: API? {
+        didSet { oldValue?.invalidate() }
+    }
     @ObservationIgnored private let store: any SessionStorage
     @ObservationIgnored private let browser: QREnrollmentClient.Browser
     @ObservationIgnored private let renew: (@MainActor (Credentials) async throws -> Credentials)?
@@ -38,6 +41,7 @@ final class SignInModel {
             if let session = self.auth, self.screen == .signedIn {
                 try await self.validate(session)
                 try Task.checkCancellation()
+                self.connectCatalog(session)
                 self.message = ""
                 self.accessDenied = false
                 return
@@ -98,6 +102,7 @@ final class SignInModel {
         generation = UUID()
         operation?.cancel()
         operation = nil
+        catalogAPI = nil
         auth?.invalidate()
         auth = nil
         do {
@@ -129,6 +134,7 @@ final class SignInModel {
         generation = UUID()
         operation?.cancel()
         operation = nil
+        catalogAPI = nil
         auth?.invalidate()
         auth = nil
         accessDenied = false
@@ -157,6 +163,7 @@ final class SignInModel {
 
     private func establish(_ credentials: Credentials, restoringLocalContent: Bool = false) async throws {
         let session = AuthSession(credentials: credentials, store: store, renew: renew)
+        catalogAPI = nil
         auth?.invalidate()
         auth = session
         serverName = credentials.connection.baseURL.host ?? credentials.connection.baseURL.absoluteString
@@ -164,9 +171,25 @@ final class SignInModel {
         if restoringLocalContent { screen = .signedIn }
         try await validate(session)
         try Task.checkCancellation()
+        connectCatalog(session)
         screen = .signedIn
         accessDenied = false
         message = ""
+    }
+
+    private func connectCatalog(_ session: AuthSession) {
+        guard catalogAPI == nil, let connection = session.credentials?.connection else { return }
+        let cache = URLCache(memoryCapacity: 32 * 1024 * 1024, diskCapacity: 0)
+        catalogAPI = API(connection: connection, auth: session, session: HTTP.makeSession(cache: cache))
+    }
+
+    func uploadScope(for libraryID: UUID) async throws -> String {
+        guard let saved = auth?.credentials else { throw ClientError.signedOut }
+        let installation = try await store.vault().installationID
+        return UploadDestination(
+            connection: saved.connection, subject: saved.subject, installationID: installation,
+            libraryID: libraryID, libraryName: ""
+        ).scope
     }
 
     private func run(_ work: @escaping @MainActor () async throws -> Void) async {
@@ -188,6 +211,7 @@ final class SignInModel {
     }
 
     private func handle(_ error: Error, version: UUID) async {
+        catalogAPI = nil
         if error is ClientError, case ClientError.signedOut = error {
             do {
                 try await store.remove()

@@ -6,26 +6,24 @@ struct LocalGalleryView: View {
     let session: SignInModel
     let signOut: () -> Void
     private let uploads = UploadModel.shared
-    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.openURL) private var openURL
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    @State private var library: LocalMediaLibrary
+    let library: LocalMediaLibrary
+    let gallery: GalleryModel
     @State private var selected: LocalMediaItem?
     @State private var managingAccess = false
 
-    init(session: SignInModel, library: LocalMediaLibrary? = nil, signOut: @escaping () -> Void) {
+    init(session: SignInModel, library: LocalMediaLibrary, gallery: GalleryModel, signOut: @escaping () -> Void) {
         self.session = session
         self.signOut = signOut
-        _library = State(initialValue: library ?? LocalMediaLibrary())
+        self.library = library
+        self.gallery = gallery
     }
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
-                VStack(alignment: .leading, spacing: 4) {
-                    header
-                    LibraryUploadProgress(uploads: uploads)
-                }
+            LazyVStack(alignment: .leading, spacing: 20) {
+                LibraryUploadProgress(uploads: uploads)
                 if !session.message.isEmpty { connectionNotice }
                 if library.authorization == .limited {
                     HStack {
@@ -38,17 +36,31 @@ struct LocalGalleryView: View {
                     .foregroundStyle(MediaStyle.secondary)
                 }
                 filters
-                if !library.hasAccess {
+                if !library.hasAccess && library.filter != .shared {
                     permissionState
-                } else if library.items.isEmpty {
+                }
+                if !gallery.timeline.items.isEmpty {
+                    chronology
+                } else if gallery.loading {
+                    ProgressView().frame(maxWidth: .infinity)
+                } else if gallery.error == nil && gallery.next == nil
+                    && (library.hasAccess || library.filter == .shared)
+                {
                     ContentUnavailableView(
-                        library.filter == .videos ? "No videos" : library.filter == .photos ? "No photos" : "No media",
+                        emptyTitle,
                         systemImage: "photo.on.rectangle",
-                        description: Text("Photos and videos you allow Nephos to access will appear here.")
+                        description: Text("Photos and videos available in this view will appear here.")
                     )
                     .padding(.top, 40)
-                } else {
-                    chronology
+                }
+                if let error = gallery.error {
+                    Text(error).font(.footnote)
+                    Button("Retry") { Task { await gallery.fetch(session: session) } }
+                }
+                if (gallery.next != nil && gallery.error == nil) || library.hasMore {
+                    Button("Load more") { loadMore() }
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .disabled(gallery.loading && !library.hasMore)
                 }
             }
             .padding(.horizontal, 16)
@@ -58,42 +70,38 @@ struct LocalGalleryView: View {
         .background(MediaStyle.background)
         .foregroundStyle(MediaStyle.text)
         .tint(MediaStyle.accent)
-        .safeAreaInset(edge: .bottom, spacing: 0) { navigation }
+        .navigationTitle("Timeline")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                LibraryOptions(library: library, managingAccess: $managingAccess, signOut: signOut)
+            }
+        }
         .background {
-            LimitedPhotosPicker(isPresented: $managingAccess) { library.refresh() }
+            LimitedPhotosPicker(isPresented: $managingAccess) { library.inventoryChanged() }
                 .frame(width: 0, height: 0)
         }
         .fullScreenCover(item: $selected) { item in
-            MediaViewer(item: item, library: library)
+            MediaViewer(item: item, library: library, gallery: gallery)
         }
-        .task { library.refresh() }
-        .onChange(of: scenePhase) { _, phase in
-            if phase == .active { library.refreshAuthorization() }
+        .onDisappear { library.stopPreheating() }
+        .refreshable {
+            library.refresh()
+            await gallery.refresh(session: session)
         }
-        .refreshable { library.refresh() }
-        .onChange(of: library.items) { _, _ in uploads.photosChanged() }
     }
 
-    private var header: some View {
-        HStack {
-            Text("Library").font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
-            Spacer()
-            Menu {
-                if library.authorization == .limited {
-                    Button("Manage Photos access", systemImage: "photo.badge.plus") { managingAccess = true }
-                }
-                NavigationLink("Uploads", value: MediaRoute.uploads)
-                NavigationLink("Settings", value: MediaRoute.settings)
-                Button(
-                    "Sign out", systemImage: "rectangle.portrait.and.arrow.right", role: .destructive, action: signOut)
-            } label: {
-                Label("Library options", systemImage: "ellipsis")
-                    .labelStyle(.iconOnly)
-                    .frame(width: 48, height: 48)
-                    .background(MediaStyle.surface, in: Circle())
-            }
-            .accessibilityIdentifier("gallery.options")
+    private var emptyTitle: String {
+        switch library.filter {
+        case .all: "No media"
+        case .videos: "No videos"
+        case .photos: "No photos"
+        case .shared: "No shared media"
         }
+    }
+
+    private func loadMore() {
+        Task { await gallery.loadMore(library: library, session: session) }
     }
 
     private var filters: some View {
@@ -124,22 +132,13 @@ struct LocalGalleryView: View {
             .accessibilityAddTraits(library.filter == filter ? .isSelected : [])
             .accessibilityIdentifier("gallery.filter.\(filter.rawValue)")
         }
-        Button {
-        } label: {
-            Text("Shared").font(.subheadline.weight(.semibold))
-                .padding(.horizontal, 12).frame(minWidth: 44, maxWidth: .infinity, minHeight: 44)
-                .background(MediaStyle.surface, in: Capsule())
-        }
-        .disabled(true)
-        .accessibilityIdentifier("gallery.filter.Shared")
-        .accessibilityHint("Shared media is not available in local-only mode.")
     }
 
     private var chronology: some View {
         LazyVStack(alignment: .leading, spacing: 24) {
-            ForEach(library.days) { day in
+            ForEach(gallery.timeline.sections) { day in
                 VStack(alignment: .leading, spacing: 10) {
-                    Text(dayTitle(day.id)).font(.headline).accessibilityAddTraits(.isHeader)
+                    Text(dayTitle(day)).font(.headline).accessibilityAddTraits(.isHeader)
                     LazyVGrid(
                         columns: [
                             GridItem(.adaptive(minimum: dynamicTypeSize.isAccessibilitySize ? 150 : 100), spacing: 2)
@@ -151,8 +150,24 @@ struct LocalGalleryView: View {
                                 selected = item
                             } label: {
                                 Color.clear.aspectRatio(1, contentMode: .fit).overlay {
-                                    MediaThumbnail(
-                                        item: item, manager: library.images, upload: uploads.thumbnailItems[item.id])
+                                    if let source = item.remote, let client = gallery.client {
+                                        RemoteImage(client: client, assetID: source.assetID)
+                                            .overlay(alignment: .bottomLeading) {
+                                                Image(systemName: source.sharedBy == nil ? "icloud" : "person.2.fill")
+                                                    .padding(6).background(.black.opacity(0.55), in: Circle())
+                                                    .foregroundStyle(.white).padding(4)
+                                            }
+                                            .overlay(alignment: .bottomTrailing) {
+                                                if item.kind == .video {
+                                                    Image(systemName: "play.fill").foregroundStyle(.white).padding(8)
+                                                }
+                                            }
+                                    } else {
+                                        MediaThumbnail(
+                                            item: item, manager: library.images,
+                                            upload: uploads.thumbnailItems[item.id],
+                                            library: library)
+                                    }
                                 }
                                 .clipped()
                                 .contentShape(Rectangle())
@@ -164,24 +179,27 @@ struct LocalGalleryView: View {
                                     : item.kind == .video
                                         ? "Video, \(LocalMediaItem.playbackTime(item.duration))" : "Photo"
                             )
-                            .accessibilityValue(
-                                uploads.thumbnailItems[item.id]?.feedback
-                                    ?? item.capturedAt?.formatted(date: .abbreviated, time: .shortened)
-                                    ?? "Date unknown"
-                            )
+                            .accessibilityValue(description(for: item))
                             .accessibilityHint("Opens the media viewer.")
                             .accessibilityIdentifier("gallery.item.\(item.id)")
                             .onAppear {
-                                uploads.watch(item.id)
-                                if item.id == library.items.last?.id { library.loadMore() }
+                                if item.remote == nil { uploads.watch(item.id) }
+                                if item.id == gallery.timeline.items.last?.id { loadMore() }
                             }
-                            .onDisappear { uploads.unwatch(item.id) }
+
+                            .onDisappear { if item.remote == nil { uploads.unwatch(item.id) } }
                         }
                     }
                 }
             }
         }
         .id(library.filter)
+    }
+
+    private func description(for item: LocalMediaItem) -> String {
+        if let owner = item.remote?.sharedBy { return "Shared by \(owner)" }
+        if let feedback = uploads.thumbnailItems[item.id]?.feedback { return feedback }
+        return item.capturedAt?.formatted(date: .abbreviated, time: .shortened) ?? "Date unknown"
     }
 
     private var permissionState: some View {
@@ -235,33 +253,11 @@ extension LocalGalleryView {
         .background(MediaStyle.surface, in: RoundedRectangle(cornerRadius: 12))
     }
 
-    private var navigation: some View {
-        HStack {
-            navigationItem("Photos", icon: "square.grid.2x2", selected: true)
-            navigationItem("Search", icon: "magnifyingglass")
-            navigationItem("People", icon: "person.2")
+    private func dayTitle(_ day: LocalMediaDay) -> String {
+        guard let date = day.id else { return "Date unknown" }
+        if day.isRange, let oldest = day.items.last?.capturedAt {
+            return (oldest..<date).formatted(.interval.day().month().year())
         }
-        .padding(.top, 10)
-        .padding(.bottom, 4)
-        .background(MediaStyle.background)
-        .overlay(alignment: .top) { Divider() }
-    }
-
-    private func navigationItem(_ title: String, icon: String, selected: Bool = false) -> some View {
-        VStack(spacing: 5) {
-            Image(systemName: icon).font(.title3)
-            Text(title).font(.caption)
-            Capsule().fill(selected ? MediaStyle.accent : .clear).frame(width: 16, height: 3)
-        }
-        .frame(maxWidth: .infinity, minHeight: 54)
-        .foregroundStyle(selected ? MediaStyle.accent : MediaStyle.secondary.opacity(0.5))
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(selected ? title : "\(title), not available in local-only mode")
-        .accessibilityAddTraits(selected ? .isSelected : [])
-    }
-
-    private func dayTitle(_ date: Date?) -> String {
-        guard let date else { return "Date unknown" }
         if Calendar.current.isDateInToday(date) { return "Today" }
         if Calendar.current.isDateInYesterday(date) { return "Yesterday" }
         return date.formatted(date: .abbreviated, time: .omitted)

@@ -4,6 +4,7 @@ import SwiftUI
 struct MediaVideoView: View {
     let item: LocalMediaItem
     let navigate: (Int) -> Void
+    var client: CatalogClient?
     @Environment(\.scenePhase) private var scenePhase
     @State private var playback = VideoPlaybackModel()
     @State private var fullscreen = false
@@ -12,7 +13,7 @@ struct MediaVideoView: View {
         VStack(spacing: 16) {
             ZStack {
                 PlayerSurface(player: playback.player)
-                    .aspectRatio(item.aspectRatio, contentMode: .fit)
+                    .aspectRatio(item.remote == nil ? item.aspectRatio : nil, contentMode: .fit)
                     .allowsHitTesting(false)
                 if let error = playback.error {
                     ContentUnavailableView {
@@ -20,7 +21,7 @@ struct MediaVideoView: View {
                     } description: {
                         Text(error)
                     } actions: {
-                        Button("Retry") { playback.load(item) }.buttonStyle(.bordered)
+                        Button("Retry") { playback.load(item, client: client) }.buttonStyle(.bordered)
                     }
                 } else if playback.isLoading {
                     ProgressView().accessibilityLabel("Loading video")
@@ -44,7 +45,7 @@ struct MediaVideoView: View {
             controls
         }
         .task(id: item.id) {
-            if playback.player.currentItem == nil { playback.load(item) }
+            if playback.player.currentItem == nil { playback.load(item, client: client) }
         }
         .onDisappear {
             if !fullscreen { playback.stop() }

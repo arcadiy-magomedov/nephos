@@ -5,6 +5,8 @@ struct PhotoImageView: View {
     let item: LocalMediaItem
     let manager: PHImageManager
     var thumbnail = false
+    var library: LocalMediaLibrary?
+    var resolutionScale: CGFloat = 1
     @Environment(\.displayScale) private var displayScale
     @State private var loader = PhotoImageLoader()
     @State private var retry = 0
@@ -12,8 +14,8 @@ struct PhotoImageView: View {
     var body: some View {
         GeometryReader { geometry in
             let target = CGSize(
-                width: min(4096, max(1, geometry.size.width * displayScale)),
-                height: min(4096, max(1, geometry.size.height * displayScale)))
+                width: min(4096, max(1, (geometry.size.width * displayScale * resolutionScale).rounded())),
+                height: min(4096, max(1, (geometry.size.height * displayScale * resolutionScale).rounded())))
             ZStack {
                 thumbnail ? MediaStyle.surface : MediaStyle.background
                 if let image = loader.image {
@@ -42,7 +44,7 @@ struct PhotoImageView: View {
             .frame(width: geometry.size.width, height: geometry.size.height)
             .clipped()
             .task(id: RequestKey(id: item.id, modifiedAt: item.modifiedAt, size: target, retry: retry)) {
-                loader.load(item.id, size: target, thumbnail: thumbnail, manager: manager)
+                loader.load(item.id, size: target, thumbnail: thumbnail, manager: manager, library: library)
             }
         }
         .onDisappear { loader.cancel() }

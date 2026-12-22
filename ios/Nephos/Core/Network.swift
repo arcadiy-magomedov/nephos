@@ -71,9 +71,9 @@ final class NoRedirects: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
 enum HTTP {
     static let delegate = NoRedirects()
     static let session: URLSession = makeSession()
-    static func makeSession() -> URLSession {
+    static func makeSession(cache: URLCache? = nil) -> URLSession {
         let config = URLSessionConfiguration.ephemeral
-        config.urlCache = nil
+        config.urlCache = cache
         config.httpCookieStorage = nil
         config.urlCredentialStorage = nil
         config.httpShouldSetCookies = false
@@ -191,9 +191,17 @@ final class API {
         try JSONDecoder().decode(type, from: await data(request(path, method: method, body: body, query: query)))
     }
     func data(_ request: URLRequest, maximum: Int = 2 * 1024 * 1024) async throws -> Data {
+        try await authorizedData(request) { request, session in
+            try await HTTP.data(request, maximum: maximum, session: session)
+        }
+    }
+
+    func authorizedData(
+        _ request: URLRequest, fetch: @Sendable (URLRequest, URLSession) async throws -> Data
+    ) async throws -> Data {
         guard !invalidated else { throw CancellationError() }
         do {
-            return try await HTTP.data(request, maximum: maximum, session: session)
+            return try await fetch(request, session)
         } catch ClientError.signedOut {
             guard !invalidated else { throw CancellationError() }
             guard let authorization = request.value(forHTTPHeaderField: "Authorization"),
@@ -203,7 +211,7 @@ final class API {
             guard !invalidated else { throw CancellationError() }
             var retried = request
             retried.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-            return try await HTTP.data(retried, maximum: maximum, session: session)
+            return try await fetch(retried, session)
         }
     }
 }

@@ -15,7 +15,7 @@ final class UploadModel {
     private(set) var message: String?
     private(set) var showsProgress = false
     private(set) var loadingLibraries = false
-    @ObservationIgnored private var repository: SQLiteUploadRepository?
+    @ObservationIgnored private(set) var repository: SQLiteUploadRepository?
     @ObservationIgnored private var configuration: UploadConfigurationStore?
     @ObservationIgnored private var files: UploadFileStore?
     @ObservationIgnored private var events: UploadEventStore?
@@ -328,7 +328,6 @@ extension UploadModel {
         needsWork = true
         lastDiscovery = nil
     }
-
 }
 
 extension UploadModel {
@@ -377,8 +376,9 @@ extension UploadModel {
             batch: stored.batch, succeeded: stored.succeeded, failed: stored.failed,
             pending: try stored.pending.map(live), succeededCount: stored.succeededCount,
             failedCount: stored.failedCount, pendingCount: stored.pendingCount)
-        thumbnailItems = Dictionary(
+        let visible = Dictionary(
             try items.map { ($0.localIdentifier, try live($0)) }, uniquingKeysWith: { first, _ in first })
+        if thumbnailItems != visible { thumbnailItems = visible }
         showsProgress = UploadWakePolicy.showsProgress(for: snapshot.batch, now: evaluatedAt)
         return evaluatedAt
     }

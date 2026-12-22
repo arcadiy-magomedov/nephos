@@ -22,6 +22,8 @@ final class VideoPlaybackModel {
     @ObservationIgnored private var playbackObserver: NSKeyValueObservation?
     @ObservationIgnored private var endObserver: NSObjectProtocol?
     @ObservationIgnored private var audioActive = false
+    @ObservationIgnored private var loader: VideoResourceLoader?
+    @ObservationIgnored private var failureObserver: NSObjectProtocol?
 
     init() {
         player.isMuted = true
@@ -32,12 +34,13 @@ final class VideoPlaybackModel {
     }
 
     deinit {
+        if let failureObserver { NotificationCenter.default.removeObserver(failureObserver) }
         if let timeObserver { player.removeTimeObserver(timeObserver) }
         if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
         if request != PHInvalidImageRequestID { PHImageManager.default().cancelImageRequest(request) }
     }
 
-    func load(_ item: LocalMediaItem) {
+    func load(_ item: LocalMediaItem, client: CatalogClient?) {
         stop()
         error = nil
         isLoading = true
@@ -45,6 +48,13 @@ final class VideoPlaybackModel {
         position = 0
         let version = generation
         do {
+            if let source = item.remote {
+                guard let client else { throw ClientError.signedOut }
+                let loader = try VideoResourceLoader(source: source, client: client)
+                self.loader = loader
+                install(try loader.playerItem())
+                return
+            }
             let asset = try LocalMediaLibrary.asset(item.id)
             let options = PHVideoRequestOptions()
             options.isNetworkAccessAllowed = true
@@ -104,6 +114,10 @@ final class VideoPlaybackModel {
 
     func stop() {
         generation = UUID()
+        loader?.cancel()
+        loader = nil
+        if let failureObserver { NotificationCenter.default.removeObserver(failureObserver) }
+        failureObserver = nil
         pause()
         if request != PHInvalidImageRequestID { PHImageManager.default().cancelImageRequest(request) }
         request = PHInvalidImageRequestID
@@ -124,10 +138,21 @@ final class VideoPlaybackModel {
             Task { @MainActor in
                 guard let self, self.player.currentItem === item else { return }
                 self.isLoading = !ready && !failed
+                if ready, item.duration.seconds.isFinite { self.duration = item.duration.seconds }
                 if failed { self.error = failure ?? "This video cannot be played." }
             }
         }
         player.replaceCurrentItem(with: item)
+        failureObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemFailedToPlayToEndTime, object: item, queue: .main
+        ) { [weak self] notification in
+            let failure = notification.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
+            Task { @MainActor in
+                guard let self, self.generation == version else { return }
+                self.pause()
+                self.error = failure?.localizedDescription ?? "The video stream was interrupted."
+            }
+        }
         timeObserver = player.addPeriodicTimeObserver(
             forInterval: CMTime(seconds: 0.25, preferredTimescale: 600), queue: .main
         ) { [weak self] time in

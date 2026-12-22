@@ -35,7 +35,7 @@ final class QualificationApp: UIResponder, UIApplicationDelegate {
             try await FileUploadQualification.start(origin: origin)
             show("Generic file uploads queued")
         case "local-gallery":
-            window?.rootViewController = UIHostingController(rootView: LocalGalleryQualification())
+            window?.rootViewController = galleryController(serverVideo: environment["NEPHOS_SERVER_VIDEO"] == "1")
         case "qr-native-checks":
             try await Task.detached { try Keychain.checkMigration() }.value
             try await checkBootstrap()
@@ -63,6 +63,11 @@ final class QualificationApp: UIResponder, UIApplicationDelegate {
             if environment["NEPHOS_UI_SCREEN"] == "invalid-qr" { await model.accept("not-a-nephos-code") }
             window?.rootViewController = UIHostingController(rootView: AppRootView(model: model))
         }
+    }
+
+    private func galleryController(serverVideo: Bool) -> UIViewController {
+        if serverVideo { return UIHostingController(rootView: ServerVideoQualification()) }
+        return UIHostingController(rootView: LocalGalleryQualification())
     }
 
     #if DEBUG && UI_QUALIFICATION && targetEnvironment(simulator)

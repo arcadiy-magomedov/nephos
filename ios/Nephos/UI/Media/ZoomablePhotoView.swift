@@ -13,7 +13,7 @@ struct ZoomablePhotoView: View {
 
     var body: some View {
         GeometryReader { geometry in
-            PhotoImageView(item: item, manager: manager)
+            PhotoImageView(item: item, manager: manager, resolutionScale: baseScale > 2 ? 4 : baseScale > 1 ? 2 : 1)
                 .scaleEffect(scale)
                 .offset(offset)
                 .contentShape(Rectangle())

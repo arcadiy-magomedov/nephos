@@ -31,7 +31,7 @@ final class LocalGalleryUITests: XCTestCase {
     func testDeniedAccessShowsSettingsWithoutPretendingTheLibraryIsEmpty() {
         allowPhotos = false
         app.resetAuthorizationStatus(for: .photos)
-        app.launch()
+        launchTimeline()
         XCTAssertTrue(app.buttons["gallery.allowAccess"].waitForExistence(timeout: 20), app.debugDescription)
         app.buttons["gallery.allowAccess"].tap()
         respondToPhotosPermission()
@@ -40,7 +40,7 @@ final class LocalGalleryUITests: XCTestCase {
     }
 
     func testFiltersFitOnOneRowWithoutHorizontalScrolling() {
-        app.launch()
+        launchTimeline()
         assertFiltersFit()
         let all = app.buttons["gallery.filter.All"]
         for title in ["Photos", "Videos", "Shared"] {
@@ -50,7 +50,7 @@ final class LocalGalleryUITests: XCTestCase {
 
     func testFiltersWrapAtAccessibilityTextSizes() {
         app.launchArguments = ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]
-        app.launch()
+        launchTimeline()
         assertFiltersFit()
         XCTAssertGreaterThan(
             app.buttons["gallery.filter.Shared"].frame.minY, app.buttons["gallery.filter.All"].frame.minY)
@@ -80,11 +80,24 @@ final class LocalGalleryUITests: XCTestCase {
         XCTAssertTrue(app.buttons["gallery.filter.Photos"].exists)
     }
 
+    func testServerOnlyVideoPlaysAndSeeksThroughAuthenticatedRanges() {
+        app.launchEnvironment["NEPHOS_SERVER_VIDEO"] = "1"
+        app.launch()
+        exerciseVideoControls()
+        XCTAssertFalse(app.buttons["viewer.options"].exists)
+    }
+
     func testVideoPlaysSeeksMutesAndEntersFullscreen() {
         openLibrary()
         app.buttons["gallery.filter.Videos"].tap()
         XCTAssertTrue(media.firstMatch.waitForExistence(timeout: 20), app.debugDescription)
         fixture("qualification.videoID").tap()
+        exerciseVideoControls()
+        app.buttons["viewer.back"].tap()
+        XCTAssertTrue(app.buttons["gallery.filter.Videos"].exists)
+    }
+
+    private func exerciseVideoControls() {
         let play = app.buttons["Play"]
         XCTAssertTrue(play.waitForExistence(timeout: 20), app.debugDescription)
         let ready = XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == true"), object: play)
@@ -99,11 +112,8 @@ final class LocalGalleryUITests: XCTestCase {
         app.buttons["Full screen"].tap()
         XCTAssertTrue(app.buttons["Close full screen"].waitForExistence(timeout: 10), app.debugDescription)
         app.buttons["Close full screen"].tap()
-        XCTAssertTrue(app.buttons["viewer.back"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["Mute"].waitForExistence(timeout: 10))
         XCTAssertEqual(app.sliders["Playback position"].value as? String, position)
-        XCTAssertTrue(app.buttons["Mute"].exists)
-        app.buttons["viewer.back"].tap()
-        XCTAssertTrue(app.buttons["gallery.filter.Videos"].exists)
     }
 
     func testConfirmedDeletionRemovesThePhotosAsset() {
@@ -160,8 +170,38 @@ final class LocalGalleryUITests: XCTestCase {
         }
     }
 
-    private func openLibrary() {
+    private func launchTimeline() {
         app.launch()
+        let timeline = app.buttons["dashboard.Timeline"]
+        XCTAssertTrue(timeline.waitForExistence(timeout: 15), app.debugDescription)
+        timeline.tap()
+    }
+
+    func testDashboardNavigatesToPlacesAndPeople() {
+        openLibrary()
+        app.navigationBars.buttons.firstMatch.tap()
+        XCTAssertTrue(app.buttons["dashboard.Places"].waitForExistence(timeout: 10))
+        attach("dashboard")
+        for lens in ["Places", "People"] {
+            let link = app.buttons["dashboard.\(lens)"]
+            XCTAssertTrue(link.waitForExistence(timeout: 15), app.debugDescription)
+            link.tap()
+            XCTAssertTrue(app.navigationBars[lens].waitForExistence(timeout: 10), app.debugDescription)
+            if lens == "Places" {
+                let place = app.buttons["places.location"].firstMatch
+                XCTAssertTrue(place.waitForExistence(timeout: 15), app.debugDescription)
+                place.tap()
+                XCTAssertTrue(app.buttons["places.item"].firstMatch.waitForExistence(timeout: 10), app.debugDescription)
+                app.navigationBars.buttons.firstMatch.tap()
+                XCTAssertTrue(app.navigationBars[lens].waitForExistence(timeout: 10))
+            }
+            app.navigationBars.buttons.firstMatch.tap()
+        }
+        XCTAssertTrue(app.buttons["dashboard.Timeline"].waitForExistence(timeout: 10))
+    }
+
+    private func openLibrary() {
+        launchTimeline()
         if app.buttons["gallery.allowAccess"].waitForExistence(timeout: 3) {
             app.buttons["gallery.allowAccess"].tap()
             respondToPhotosPermission()
@@ -169,7 +209,7 @@ final class LocalGalleryUITests: XCTestCase {
         if app.buttons["Open Settings"].exists, !media.firstMatch.exists {
             app.terminate()
             app.resetAuthorizationStatus(for: .photos)
-            app.launch()
+            launchTimeline()
             handledPhotosPrompt = false
             app.buttons["gallery.allowAccess"].tap()
             respondToPhotosPermission()
